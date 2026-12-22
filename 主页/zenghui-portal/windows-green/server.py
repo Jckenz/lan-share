@@ -57,6 +57,7 @@ if sys.stdout is None or sys.stderr is None:
 # 两个目录在 main() 里确定：配置里写死 / 拖拽文件夹进来
 SHARE = ""
 INBOX = ""
+STAGING_DIR_NAME = "_暂存区（不分享）"
 SERVER = None  # 启动后在 main() 里赋值，供「停止服务」使用
 QRJS = ""     # 二维码库，启动时从资源目录读入并内联到控制台页面
 
@@ -306,6 +307,11 @@ def normalize_dir(raw):
     return path, None
 
 
+def ensure_staging_dir(share_dir):
+    """确保共享目录中存在默认隐藏的暂存文件夹。"""
+    os.makedirs(os.path.join(share_dir, STAGING_DIR_NAME), exist_ok=True)
+
+
 def ask_dir(label, current):
     """询问目录：回车保持不变；输入 s 弹出选择窗口；也可直接输入/拖入路径。"""
     while True:
@@ -345,6 +351,11 @@ def resolve_paths():
     INBOX = os.path.abspath(inbox)
     if not os.path.isdir(SHARE):
         print("共享目录不存在：" + SHARE)
+        sys.exit(1)
+    try:
+        ensure_staging_dir(SHARE)
+    except OSError as e:
+        print("共享目录中的暂存文件夹无法创建：%s（%s）" % (SHARE, e))
         sys.exit(1)
     try:
         os.makedirs(INBOX, exist_ok=True)
@@ -544,7 +555,7 @@ class _MultipartStream:
                     output.write(bytes(self.buffer[:safe_size]))
                 del self.buffer[:safe_size]
             if not self._fill():
-                raise ValueError("multipart 分隔符缺失")
+                raise EOFError("请求内容不完整")
 
     def drain(self):
         self.buffer.clear()
@@ -637,7 +648,12 @@ h2{font-size:15px;margin:0 0 14px}
 .files a{color:#1a5fb4;text-decoration:none;font-size:14px;word-break:break-all;flex:1}
 .files .meta{color:#8f959e;font-size:12px;white-space:nowrap}
 .hint{color:#8f959e;font-size:12px;line-height:1.7;margin:10px 0 12px}
+.staging-note{margin:12px 0 0;padding:10px 12px;border-left:4px solid #d97706;
+background:#fff7e6;color:#7a4b00;font-size:14px;font-weight:700}
 input[type=file]{width:100%;font-size:13px;padding:8px;border:1px solid #d9dce1;border-radius:6px;background:#fff;margin-bottom:8px}
+#uploadProgress{display:block;width:100%;height:8px;margin:12px 0 4px;accent-color:#1a5fb4}
+#uploadProgress[hidden]{display:none}
+#uploadDetails{font-size:12px;color:#646a73;min-height:1.7em}
 button{font:inherit;font-size:13px;padding:8px 16px;margin:6px 6px 0 0;border:1px solid #1a5fb4;
 background:#1a5fb4;color:#fff;border-radius:6px;cursor:pointer}
 button.ghost{background:#fff;color:#1a5fb4}
@@ -704,17 +720,59 @@ document.getElementById('zipBtn').onclick=function(){
 };
 }
 if(document.getElementById('send')){
-document.getElementById('send').onclick=function(){
-  var input=document.getElementById('file');
+var input=document.getElementById('file');
+var status=document.getElementById('status');
+var details=document.getElementById('uploadDetails');
+var progress=document.getElementById('uploadProgress');
+var send=document.getElementById('send');
+var cancel=document.getElementById('cancelUpload');
+var request=null;
+function formatBytes(bytes){
+  if(bytes<1024)return bytes+' B';
+  if(bytes<1048576)return (bytes/1024).toFixed(1)+' KB';
+  return (bytes/1048576).toFixed(1)+' MB';
+}
+function finishUpload(){
+  request=null;send.disabled=false;input.disabled=false;cancel.hidden=true;
+}
+send.onclick=function(){
   if(!input.files||!input.files.length){document.getElementById('status').textContent='请先选择文件';return;}
   var fd=new FormData();
   for(var i=0;i<input.files.length;i++)fd.append('file',input.files[i]);
-  var st=document.getElementById('status'),btn=document.getElementById('send');
-  btn.disabled=true;st.textContent='上传中，请勿关闭页面…';
-  fetch('/upload',{method:'POST',body:fd}).then(function(r){return r.json()}).then(function(d){
-    st.textContent=d.msg;btn.disabled=false;if(d.ok)input.value='';
-  }).catch(function(e){st.textContent='上传失败：'+e;btn.disabled=false;});
+  request=new XMLHttpRequest();
+  var started=Date.now();
+  send.disabled=true;input.disabled=true;cancel.hidden=false;
+  progress.hidden=false;progress.value=0;details.textContent='准备上传…';
+  status.textContent='正在上传…';
+  request.upload.onprogress=function(event){
+    if(!event.lengthComputable)return;
+    var elapsed=Math.max((Date.now()-started)/1000,0.001);
+    var percent=event.total?Math.floor(event.loaded/event.total*100):0;
+    progress.value=percent;
+    details.textContent=percent+'% · '+formatBytes(event.loaded)+' / '+formatBytes(event.total)+
+      ' · '+formatBytes(Math.round(event.loaded/elapsed))+'/秒';
+  };
+  request.upload.onload=function(){
+    cancel.hidden=true;
+    status.textContent='文件已发送，等待保存确认…';
+  };
+  request.onload=function(){
+    var result;
+    try{result=JSON.parse(request.responseText);}catch(error){result=null;}
+    if(request.status>=200&&request.status<300&&result){
+      status.textContent=result.msg;
+      if(result.ok)input.value='';
+    }else{
+      status.textContent=result&&result.msg?result.msg:'上传失败（HTTP '+request.status+'）';
+    }
+  };
+  request.onerror=function(){status.textContent='上传失败：网络连接中断';};
+  request.onabort=function(){status.textContent='上传已取消；未完成的文件已清理';};
+  request.onloadend=finishUpload;
+  request.open('POST','/upload');
+  request.send(fd);
 };
+cancel.onclick=function(){if(request)request.abort();};
 }
 </script></body></html>"""
 
@@ -729,8 +787,11 @@ UPLOAD_CARD = """<div class="card">
 <h2>上传文件给发布方</h2>
 <div class="hint">__UPLOAD_HINT__</div>
 <input type="file" id="file" multiple>
-<div id="status"></div>
+<div id="status" role="status" aria-live="polite"></div>
+<progress id="uploadProgress" max="100" value="0" hidden aria-label="上传进度"></progress>
+<div id="uploadDetails"></div>
 <button id="send" type="button">上传</button>
+<button id="cancelUpload" class="ghost" type="button" hidden>取消上传</button>
 </div>"""
 
 CONTROL_PAGE = """<!DOCTYPE html>
@@ -756,6 +817,7 @@ CONTROL_PAGE = """<!DOCTYPE html>
 <input type="text" id="sharePath" spellcheck="false" style="flex:1">
 <button type="button" id="pickShare">选择文件夹</button>
 </div>
+<div class="staging-note">暂存区：__STAGING_DIR_NAME__</div>
 </div>
 <div class="prow">
 <label>接收目录 <em>— 对方上传的文件存到这里</em></label>
@@ -770,7 +832,7 @@ CONTROL_PAGE = """<!DOCTYPE html>
 <span class="hint">不勾选 = 对方页面上不出现这一栏</span>
 </div>
 <div class="prow">
-<button class="primary" id="savePaths" type="button" style="background:#1a5fb4;color:#fff;border-color:#1a5fb4">保存并生效</button>
+<button class="primary" id="savePaths" type="button" hidden style="background:#1a5fb4;color:#fff;border-color:#1a5fb4">保存并生效</button>
 <span class="hint" id="pathMsg"></span>
 </div>
 </div>
@@ -800,6 +862,30 @@ var inboxEl = document.getElementById('inboxPath');
 var shareOnEl = document.getElementById('shareOn');
 var inboxOnEl = document.getElementById('inboxOn');
 var msgEl = document.getElementById('pathMsg');
+var saveBtn = document.getElementById('savePaths');
+var applied = null;
+
+function currentSettings() {
+  return { share: shareEl.value, inbox: inboxEl.value,
+           shareOn: shareOnEl.checked, inboxOn: inboxOnEl.checked };
+}
+function sameSettings(a, b) {
+  return a.share === b.share && a.inbox === b.inbox &&
+         a.shareOn === b.shareOn && a.inboxOn === b.inboxOn;
+}
+function refreshSaveButton() {
+  if (!applied) return;
+  var current = currentSettings();
+  saveBtn.hidden = sameSettings(current, applied);
+}
+function setApplied(d, previous) {
+  applied = { share: d.share, inbox: d.inbox, shareOn: d.shareOn, inboxOn: d.inboxOn };
+  if (!previous || shareEl.value === previous.share) shareEl.value = d.share;
+  if (!previous || inboxEl.value === previous.inbox) inboxEl.value = d.inbox;
+  if (!previous || shareOnEl.checked === previous.shareOn) shareOnEl.checked = d.shareOn;
+  if (!previous || inboxOnEl.checked === previous.inboxOn) inboxOnEl.checked = d.inboxOn;
+  refreshSaveButton();
+}
 
 function draw(i) {
   cur = i;
@@ -819,22 +905,18 @@ function draw(i) {
 function setMsg(t, cls) { msgEl.textContent = t; msgEl.className = 'hint' + (cls ? ' ' + cls : ''); }
 
 function save() {
-  var btn = document.getElementById('savePaths');
-  btn.disabled = true; setMsg('保存中…', '');
+  var submitted = currentSettings();
+  saveBtn.disabled = true; setMsg('保存中…', '');
   fetch('/settings/paths', { method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ share: shareEl.value, inbox: inboxEl.value,
-                           shareOn: shareOnEl.checked, inboxOn: inboxOnEl.checked })
+    body: JSON.stringify(submitted)
   }).then(function(r){return r.json();}).then(function(d){
     if (d && d.ok) {
-      if (d.share) shareEl.value = d.share;
-      if (d.inbox) inboxEl.value = d.inbox;
-      if (d.shareOn !== undefined) shareOnEl.checked = d.shareOn;
-      if (d.inboxOn !== undefined) inboxOnEl.checked = d.inboxOn;
+      setApplied(d, submitted);
       setMsg('已生效', 'ok');
     } else setMsg((d && d.msg) || '保存失败', 'err');
   }).catch(function(e){ setMsg('保存失败：' + e, 'err'); })
-    .then(function(){ btn.disabled = false; });
+    .then(function(){ saveBtn.disabled = false; refreshSaveButton(); });
 }
 function pick(field) {
   setMsg('请在弹出的窗口里选择文件夹…', '');
@@ -842,12 +924,27 @@ function pick(field) {
     headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ field: field })
   }).then(function(r){return r.json();}).then(function(d){
     if (d && d.ok && d.path) {
-      if (field === 'share') shareEl.value = d.path; else inboxEl.value = d.path;
-      setMsg('已选好，点「保存并生效」即可', 'ok');
+      if (!applied) {
+        applied = { share: d.share, inbox: d.inbox,
+                    shareOn: d.shareOn, inboxOn: d.inboxOn };
+      }
+      if (field === 'share') {
+        shareEl.value = d.path;
+        applied.share = d.path;
+      } else {
+        inboxEl.value = d.path;
+        applied.inbox = d.path;
+      }
+      refreshSaveButton();
+      setMsg('已立即生效', 'ok');
     } else setMsg((d && d.msg) || '未选择', '');
   }).catch(function(e){ setMsg('选择失败：' + e, 'err'); });
 }
-document.getElementById('savePaths').onclick = save;
+saveBtn.onclick = save;
+shareEl.addEventListener('input', refreshSaveButton);
+inboxEl.addEventListener('input', refreshSaveButton);
+shareOnEl.addEventListener('change', refreshSaveButton);
+inboxOnEl.addEventListener('change', refreshSaveButton);
 document.getElementById('pickShare').onclick = function(){ pick('share'); };
 document.getElementById('pickInbox').onclick = function(){ pick('inbox'); };
 document.getElementById('copy').onclick = function(){
@@ -882,10 +979,7 @@ document.addEventListener('keydown', function(e) { if (e.key === 'Escape') close
 
 fetch('/settings/paths').then(function(r){return r.json();}).then(function(d){
   if (d && d.ok) {
-    if (d.share) shareEl.value = d.share;
-    if (d.inbox) inboxEl.value = d.inbox;
-    if (d.shareOn !== undefined) shareOnEl.checked = d.shareOn;
-    if (d.inboxOn !== undefined) inboxOnEl.checked = d.inboxOn;
+    setApplied(d);
   }
 });
 draw(0);
@@ -1032,6 +1126,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 '%s'
                 '<form class="card" method="post" action="/settings/save">'
                 '<h2>共享目录</h2><div class="hint">接收方下载这里面的文件</div>'
+                '<div class="staging-note">暂存区：__STAGING_DIR_NAME__</div>'
                 '<input type="text" name="share" value="%s" style="width:100%%;font-size:13px;'
                 'padding:8px 10px;border:1px solid #d9dce1;border-radius:6px;margin-bottom:16px">'
                 '<h2>接收目录</h2><div class="hint">接收方上传的文件存到这里</div>'
@@ -1042,13 +1137,22 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 '<label><input type="checkbox" name="inboxOn"%s> 开放上传</label>'
                 '<span style="color:#8f959e;font-size:12px">不勾选 = 对方页面上不出现这一栏</span>'
                 '</div>'
-                '<button type="submit">保存并生效</button>'
-                '</form></div></body></html>'
+                '<button type="submit" hidden>保存并生效</button>'
+                '</form></div><script>(function(){'
+                'var form=document.querySelector("form"),button=form.querySelector("button");'
+                'var fields=Array.prototype.slice.call(form.querySelectorAll("input"));'
+                'var initial=fields.map(function(field){return field.type==="checkbox"?field.checked:field.value;});'
+                'function update(){button.hidden=fields.every(function(field,i){'
+                'return (field.type==="checkbox"?field.checked:field.value)===initial[i];'
+                '});}'
+                'fields.forEach(function(field){field.addEventListener("input",update);'
+                'field.addEventListener("change",update);});update();})();</script>'
+                '</body></html>'
                 % (PAGE_CSS, tip, html.escape(SHARE, quote=True),
                    html.escape(INBOX, quote=True),
                    " checked" if CFG["共享开关"] else "",
                    " checked" if CFG["接收开关"] else ""))
-        self.send_html(page)
+        self.send_html(page.replace("__STAGING_DIR_NAME__", STAGING_DIR_NAME))
 
     def handle_settings_save(self):
         global SHARE, INBOX
@@ -1086,6 +1190,10 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 new_inbox = path
         if errors:
             return self.settings_page("；".join(errors), False)
+        try:
+            ensure_staging_dir(new_share)
+        except OSError as e:
+            return self.settings_page("共享目录中的暂存文件夹无法创建：%s" % e, False)
         SHARE, INBOX = new_share, new_inbox
         if share_raw:
             save_config_value("共享目录", SHARE)
@@ -1138,6 +1246,10 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 new_inbox = path
         if errors:
             return self.json_cors(False, "；".join(errors))
+        try:
+            ensure_staging_dir(new_share)
+        except OSError as e:
+            return self.json_cors(False, "共享目录中的暂存文件夹无法创建：%s" % e)
 
         SHARE, INBOX = new_share, new_inbox
         # 只在真正改了路径时才写回，避免把默认目录以绝对路径固化（否则文件夹搬走后会失效）
@@ -1180,6 +1292,10 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             return self.json_cors(False, "未选择")
         picked = os.path.abspath(picked)
         if field == "share":
+            try:
+                ensure_staging_dir(picked)
+            except OSError as e:
+                return self.json_cors(False, "共享目录中的暂存文件夹无法创建：%s" % e)
             SHARE = picked
             save_config_value("共享目录", SHARE)
         else:
@@ -1303,6 +1419,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         if not urls:
             urls = ["http://127.0.0.1:%d/" % self.server.server_port]
         page = (CONTROL_PAGE.replace("__CSS__", PAGE_CSS)
+                            .replace("__STAGING_DIR_NAME__", STAGING_DIR_NAME)
                             .replace("__QRJS__", QRJS)
                             .replace("__LAN_URLS__", json.dumps(urls, ensure_ascii=False))
                             .replace("__PORT__", str(self.server.server_port)))
@@ -1466,6 +1583,12 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             return self.json_resp(False, "当前有上传正在处理，请稍后重试")
         try:
             saved = _save_multipart_upload(self.rfile, length, ctype, INBOX)
+        except EOFError:
+            self.close_connection = True
+            return
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            self.close_connection = True
+            return
         except Exception as e:
             self.close_connection = True
             return self.json_resp(False, "上传失败：%s" % e)
