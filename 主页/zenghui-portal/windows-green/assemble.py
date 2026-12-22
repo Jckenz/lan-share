@@ -11,10 +11,9 @@ DIST = os.path.join(BASE, "dist", "局域网传文件")
 COPY = [
     ("配置.txt", "配置.txt"),
     ("使用说明.txt", "使用说明.txt"),
-    (os.path.join("共享文件", "_把要发的文件放这里.txt"),
-     os.path.join("共享文件", "_把要发的文件放这里.txt")),
 ]
 DIRS = ["共享文件", "收到的文件"]
+SHARE_PLACEHOLDER = "暂存文件请放入「_暂存区（不分享）」；需要分享的文件放在此目录。\n"
 
 
 def main():
@@ -30,6 +29,9 @@ def main():
             print("缺少源文件：%s" % src_rel)
             return 1
         shutil.copy2(src, dst)
+    placeholder = os.path.join(DIST, "共享文件", "_把要发的文件放这里.txt")
+    with open(placeholder, "w", encoding="utf-8", newline="\n") as f:
+        f.write(SHARE_PLACEHOLDER)
     print("已组装：%s" % DIST)
     for root, dirs, files in os.walk(DIST):
         if "_internal" in root:

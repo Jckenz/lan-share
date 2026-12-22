@@ -180,6 +180,27 @@ class UploadTests(unittest.TestCase):
             )
         )
 
+    def test_cancelled_upload_removes_incomplete_file(self):
+        complete_body = self.multipart(
+            [self.file_part("partial.bin", b"unfinished data")]
+        )
+        closing = ("--" + self.boundary + "--\r\n").encode("ascii")
+        body = complete_body[:-len(closing)]
+        handler = self.make_request(body, content_length=len(complete_body))
+
+        handler.handle_upload()
+
+        self.assertTrue(handler.close_connection)
+        self.assertEqual(os.listdir(self.temp_dir.name), [])
+        self.assertEqual(handler.wfile.getvalue(), b"")
+
+    def test_upload_page_reports_progress_speed_and_cancellation(self):
+        self.assertIn('id="uploadProgress"', server.UPLOAD_CARD)
+        self.assertIn('id="cancelUpload"', server.UPLOAD_CARD)
+        self.assertIn("request.upload.onprogress", server.SHARE_PAGE)
+        self.assertIn("formatBytes(Math.round(event.loaded/elapsed))+'/秒'", server.SHARE_PAGE)
+        self.assertIn("request.abort()", server.SHARE_PAGE)
+
     def test_failed_write_removes_partial_file(self):
         body = self.multipart([self.file_part("partial.bin", b"unfinished data")])
         handler = self.make_request(body)

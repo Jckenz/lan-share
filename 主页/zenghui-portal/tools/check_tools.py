@@ -9,7 +9,8 @@
 4. 工具箱列表：条数与 portal-tools.js 的 children 一致；每个 a.pg-tool 的站内 href
    在本地产物里能落到一个 index.html（外链跳过，不判死链）。
 5. 下载区：a 的 href 指向的文件真实存在，且页面写的「（X MB）」与文件大小对得上（±0.2MB）。
-6. 入口一致：assets/portal-tools.js 里有 id=tools 的条目且 href=/tools/；
+6. 绿色版下载指纹为当前源码，站点 ZIP 与下载源完全一致。
+7. 入口一致：assets/portal-tools.js 里有 id=tools 的条目且 href=/tools/；
    首页 noscript 兜底里出现「工具箱」及其全部 chip（JS 不可用时也能进）。
 
 用法：python tools/check_tools.py
@@ -156,6 +157,23 @@ def main() -> int:
                 bad("%s 实际 %.2f MB，页面写 %s MB" % (href, actual, claimed))
         if not filename.endswith(".zip"):
             bad("download 文件名不是 .zip：%s" % filename)
+
+    print("4b) 绿色版下载是否对应当前源码")
+    release_check = os.path.join(PROJECT_ROOT, "windows-green", "build_release.py")
+    result = subprocess.run(
+        [sys.executable, release_check, "--check"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+        check=False,
+    )
+    if result.returncode == 0:
+        ok("绿色版源码指纹、下载包和站点副本一致")
+    else:
+        detail = (result.stdout + result.stderr).strip().splitlines()
+        bad("绿色版发布检查失败：%s" % (detail[-1] if detail else "请检查 ZIP 构建信息"))
 
     print("5) 网页直传（脚本齐备 + 页面真的引了它）")
     for rel in ("tools/lan-share/direct.js", "tools/lan-share/qrcode.min.js"):
