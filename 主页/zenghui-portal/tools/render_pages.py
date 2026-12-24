@@ -43,7 +43,7 @@ LEGAL = os.path.join(PROJECT_ROOT, "fragments", "legal-footer.html")
 PORTAL_TOOLS_JS = os.path.join(PROJECT_ROOT, "assets", "portal-tools.js")
 DOWNLOAD_DIR = os.path.join(PROJECT_ROOT, "downloads")
 
-ASSET_VER = "20261127t"
+ASSET_VER = "20261224a"
 
 # 输出文件 ← content 文件（顺序与 ARCH §2 一致）
 PAGES = [
@@ -64,7 +64,7 @@ PAGES = [
 # 需要随站点一起发布的二进制（源文件 → site 内相对路径）。
 # 源文件放 downloads/（不进 HTML 构建），构建时原样复制，避免 site/ 被清后丢包。
 DOWNLOADS = [
-    ("lan-share-1.0.0.zip", "tools/lan-share/lan-share-1.0.0.zip"),
+    ("lan-share-1.2.0.zip", "tools/lan-share/lan-share-1.2.0.zip"),
 ]
 
 # 网页直传的交互区（片段 + 两个本地脚本），只服务 /tools/lan-share/

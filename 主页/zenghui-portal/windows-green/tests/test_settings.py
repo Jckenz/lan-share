@@ -70,14 +70,22 @@ class SettingsTests(unittest.TestCase):
                 },
             )
 
-    def test_control_page_only_exposes_save_after_changes(self):
+    def test_control_page_applies_settings_immediately(self):
         page = server.CONTROL_PAGE.replace(
             "__STAGING_DIR_NAME__", server.STAGING_DIR_NAME
         )
 
-        self.assertIn('id="savePaths" type="button" hidden', page)
-        self.assertIn("sameSettings(current, applied)", page)
-        self.assertIn("已立即生效", page)
+        self.assertNotIn("savePaths", page)
+        self.assertNotIn("保存并生效", page)
+        # 路径字段 change（blur/Enter）即生效，开关 change 即生效，出错时回滚到 applied
+        self.assertIn("shareEl.addEventListener('change'", page)
+        self.assertIn("inboxEl.addEventListener('change'", page)
+        self.assertIn("shareOnEl.addEventListener('change'", page)
+        self.assertIn("inboxOnEl.addEventListener('change'", page)
+        self.assertIn("e.key === 'Enter'", page)
+        self.assertIn("apply({ share: shareEl.value }", page)
+        self.assertIn("shareEl.value = applied.share", page)
+        self.assertIn("已生效", page)
         self.assertIn(server.STAGING_DIR_NAME, page)
 
     def test_fallback_settings_page_hides_save_until_a_field_changes(self):

@@ -2,6 +2,8 @@ import io
 import json
 import os
 import tempfile
+import threading
+import time
 import unittest
 from datetime import datetime
 from unittest import mock
@@ -201,6 +203,22 @@ class UploadTests(unittest.TestCase):
         self.assertIn("formatBytes(Math.round(event.loaded/elapsed))+'/秒'", server.SHARE_PAGE)
         self.assertIn("request.abort()", server.SHARE_PAGE)
 
+    def test_upload_page_uploads_chosen_files_sequentially(self):
+        self.assertIn("选择文件上传", server.UPLOAD_CARD)
+        self.assertIn('type="file" id="file" multiple hidden', server.UPLOAD_CARD)
+        self.assertIn("input.click()", server.SHARE_PAGE)
+        self.assertIn("fd.append('file',f)", server.SHARE_PAGE)
+        self.assertIn("next()", server.SHARE_PAGE)
+        self.assertIn("current+'/'+queue.length+' · '+f.name", server.SHARE_PAGE)
+        self.assertIn("超过 500 MB，传不了", server.SHARE_PAGE)
+        self.assertIn("已上传 '+doneCount+' 个文件", server.SHARE_PAGE)
+
+    def test_zip_button_label_and_all_files_download(self):
+        self.assertIn("__ZIPBTN__", server.DOWNLOAD_CARD)
+        self.assertIn("打包下载（", server.SHARE_PAGE)
+        self.assertIn("全部打包下载", server.SHARE_PAGE)
+        self.assertIn("zipLabel()", server.SHARE_PAGE)
+
     def test_failed_write_removes_partial_file(self):
         body = self.multipart([self.file_part("partial.bin", b"unfinished data")])
         handler = self.make_request(body)
@@ -254,16 +272,63 @@ class UploadTests(unittest.TestCase):
         self.assertLessEqual(max(handler.rfile.read_sizes), server.UPLOAD_CHUNK_SIZE)
         self.assertTrue(os.path.isfile(saved_path))
 
-    def test_rejects_a_concurrent_upload_without_reading_it(self):
+    def test_rejects_a_concurrent_upload_only_after_timeout(self):
         body = self.multipart([self.file_part("queued.bin", b"data")])
         handler = self.make_request(body)
-        with mock.patch.object(server.UPLOAD_SEMAPHORE, "acquire", return_value=False):
+        with mock.patch.object(
+            server.UPLOAD_SEMAPHORE, "acquire", return_value=False
+        ) as acquire:
             handler.handle_upload()
 
+        acquire.assert_called_once_with(timeout=120)
         self.assertFalse(self.response(handler)["ok"])
         self.assertIn("稍后重试", self.response(handler)["msg"])
         self.assertTrue(handler.close_connection)
         self.assertEqual(handler.rfile.read_sizes, [])
+
+    def test_more_than_eight_parallel_uploads_all_succeed(self):
+        body = self.multipart([self.file_part("par.bin", b"data")])
+        total = server.UPLOAD_SEMAPHORE._value + 2  # 名额 8 个：发 10 个并发
+        hold = threading.Event()
+        entered = []
+        lock = threading.Lock()
+        real_save = server._save_multipart_upload
+
+        def slow_save(rfile, length, ctype, inbox):
+            with lock:
+                entered.append(1)
+            hold.wait(5)
+            return real_save(rfile, length, ctype, inbox)
+
+        results = [None] * total
+
+        def run(i):
+            handler = self.make_request(body)
+            handler.handle_upload()
+            results[i] = self.response(handler)
+
+        with mock.patch.object(
+            server, "_save_multipart_upload", side_effect=slow_save
+        ):
+            threads = [
+                threading.Thread(target=run, args=(i,)) for i in range(total)
+            ]
+            for t in threads:
+                t.start()
+            # 前 8 个占满名额、第 9/10 个在 acquire 里等着时再放行
+            deadline = time.time() + 5
+            while len(entered) < 8 and time.time() < deadline:
+                time.sleep(0.01)
+            self.assertEqual(len(entered), 8)
+            hold.set()
+            for t in threads:
+                t.join(10)
+
+        self.assertTrue(all(r and r["ok"] for r in results))
+        self.assertEqual(
+            len([f for f in os.listdir(self.temp_dir.name) if f.endswith(".bin")]),
+            total,
+        )
 
 
 if __name__ == "__main__":

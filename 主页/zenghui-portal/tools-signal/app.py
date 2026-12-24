@@ -40,7 +40,7 @@ GET  /rooms/{rid}/wait?pid=&since=N  → 长轮询 25 秒
                                         "hostActive","hostLeft"}
 POST /rooms/{rid}/send               body {"from","to"?,"type","data"} → {"seq"}
                                        type 约定：offer/answer/ice（直连）、relay（改走中转）、app（控制消息）
-POST /rooms/{rid}/leave              body {"from"} → {"ok":true}  页面关闭时告别（房主只标记不移除）
+POST /rooms/{rid}/leave              body {"from"} → {"ok":true}  页面关闭时告别（房主告别会清掉该房间全部中转密文；访客告别只清它没传完的）
 POST /rooms/{rid}/close              → {"ok":true}
 --- 临时存放 ---
 POST /rooms/{rid}/blobs              {"pid","name","size","to"} → {"bid"}   预留（查成员与额度；to 可为 "host"）
@@ -81,7 +81,7 @@ MAX_RELAYS = 12           # 同时走服务器中转的设备上限：占带宽�
 MAX_MSGS = 2400           # 每房间消息上限（按 100 台设备 × 若干条并发估算）
 MAX_BODY = 256 * 1024     # 单条消息上限（SDP 通常 <12KB）
 # 配对码：6 位纯数字。手输时手机直接给数字键盘，也不用分大小写。
-# 房间 180 秒过期、建房另有速率限制，100 万种组合在同一个有效期内的碰撞概率可忽略。
+# 房间 1800 秒无房主活动过期、建房另有速率限制，100 万种组合在同一个有效期内的碰撞概率可忽略。
 ALPHABET = string.digits
 PID_ALPHABET = string.ascii_lowercase + string.digits
 
@@ -92,6 +92,11 @@ ROOM_BLOB_MAX = 1024 * 1024 * 1024    # 每个房间
 STORE_MAX = 5 * 1024 * 1024 * 1024    # 磁盘上同时存放的总量
 DAILY_MAX = 5 * 1024 * 1024 * 1024    # 每天经手中转的总量
 PUT_MAX = 8 * 1024 * 1024             # 单次上传分片上限（nginx client_max_body_size 要略大于它）
+# 存放承诺（页面上对用户就是这么说的）：
+#   分享方关闭页面（leave）→ 该房间全部密文立即删除；
+#   访客离开 → 只删它没传完的半成品，已传完的成品保留（接收方可能正在下）；
+#   房间消亡（房主 ROOM_TTL 没动静，或房间被清）→ blob_sweep 连带清掉；
+#   任何情况下密文最长放 24 小时，传一半的放 10 分钟。
 BLOB_TTL = 24 * 3600.0                # 密文文件最长存放时间
 BLOB_OPEN_TTL = 600.0                # 传了一半没下文的，多久算放弃
 IO_CHUNK = 256 * 1024
@@ -281,6 +286,40 @@ def blob_reserve(room: Room, pid: str, name: str, size: int, to: str) -> tuple:
         return bid, None
 
 
+def room_expired(room: Room, now: float) -> bool:
+    """房间是否该清了：看的是房主本人最后一次活动时间，不是房间整体。
+
+    访客的每次长轮询都会刷新 room.last——房主手机锁屏/断电之后，
+    只要还有访客在轮询，房间和里面的密文文件就永远不会死。
+    房主都没了，房间里的文件也就没有存在意义。
+    """
+    host = host_pid(room)
+    if host is None:
+        return now - room.last > ROOM_TTL
+    return now - room.members.get(host, 0.0) > ROOM_TTL
+
+
+def room_blobs_remove(rid: str, frm: str = "", only_unfinished: bool = False) -> int:
+    """删除某房间（可限定某成员名下）的密文文件，返回删除数。
+
+    锁序约定：只能在 BLOBS_LOCK 层级取锁——绝不能在持有 room.cond 时调用本函数
+    （blob 上传路径的锁序是 blob.lock → BLOBS_LOCK，房间锁嵌进去就成环）。
+    """
+    removed = 0
+    with BLOBS_LOCK:
+        for bid in list(BLOBS):
+            item = BLOBS[bid]
+            if item.rid != rid:
+                continue
+            if frm and item.frm != frm:
+                continue
+            if only_unfinished and item.ready:
+                continue
+            blob_remove(bid)
+            removed += 1
+    return removed
+
+
 def blob_sweep(live_rids) -> int:
     """清掉该删的密文文件：房间没了的、传一半没下文的、放太久的、磁盘上没登记的；再兜底一次总量。
     返回删掉的个数。"""
@@ -316,7 +355,7 @@ def reaper() -> None:
         time.sleep(15)
         now = time.time()
         with ROOMS_LOCK:
-            dead = [rid for rid, room in ROOMS.items() if now - room.last > ROOM_TTL]
+            dead = [rid for rid, room in ROOMS.items() if room_expired(room, now)]
             for rid in dead:
                 ROOMS.pop(rid, None)
             live = set(ROOMS)
@@ -571,7 +610,6 @@ class Handler(BaseHTTPRequestHandler):
             self._send(400, {"ok": False, "error": "bad body"})
             return
         who = str(body.get("from") or "")[:16]
-        now = time.time()
         with room.cond:
             if who not in room.members:
                 self._send(403, {"ok": False, "error": "not a member"})
@@ -588,6 +626,13 @@ class Handler(BaseHTTPRequestHandler):
                               "to": None, "data": {"pid": who, "who": who_left}})
             room.msgs = room.msgs[-MAX_MSGS:]
             room.cond.notify_all()
+        # 存文件删除放在房间锁外面：room.cond 与 BLOBS_LOCK 不嵌套（见 room_blobs_remove 的锁序约定）
+        if who_left == "host":
+            # 房主页面关了 = 房间实质结束：名下的中转密文没有继续存放的意义
+            room_blobs_remove(room.rid)
+        else:
+            # 访客离开：它没传完的半成品删掉；已 ready 的成品保留——接收方可能正在下载
+            room_blobs_remove(room.rid, frm=who, only_unfinished=True)
         self._send(200, {"ok": True})
 
     def _append(self, room: Room) -> None:

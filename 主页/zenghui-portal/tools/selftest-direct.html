@@ -1,0 +1,788 @@
+<!DOCTYPE html>
+<!-- 局域网传文件自测（在线版）：同一浏览器开 3 个 iframe，跑真实的 /tools/lan-share/ 页面。
+     阶段 A：分享模式（两台手机拉不同文件 + 队列 + 全部下载 + 中途取消）
+     阶段 B：接收模式（连上前先选文件排队、电脑确认/拒绝、自动接收）
+     阶段 C：吞吐基准（直连，本机回环）
+     阶段 D：失败路径（对方关页面 / 不同网络 / 被隔离 / 配对码不存在回开局）
+     阶段 E~H：服务器中转（未同意不上传、同意后同码连接、密文、收回许可中止+清文件、
+                接收仍先确认、拒绝、自动接收、上传中途收回、一边改道另一边跟随、超限提示）
+     只在本地跑：python tools-signal/app.py --store build/store + python tools/dev_direct.py 8769
+     → http://127.0.0.1:8769/selftest-direct.html ，结果 PUT 到 /__test 打印在服务端。
+     本文件不进发布产物（构建不复制，测试时手工拷进 site/）。 -->
+<html lang="zh-CN">
+<head><meta charset="utf-8"><title>局域网传文件自测</title>
+<style>body{font:13px/1.6 ui-monospace,Menlo,monospace;margin:12px}iframe{border:1px solid #ccc;vertical-align:top;margin-right:4px}</style>
+</head>
+<body>
+<pre id="log">starting…</pre>
+<div>
+  <iframe id="host" src="/tools/lan-share/" width="420" height="900"></iframe>
+  <iframe id="g1" width="420" height="900"></iframe>
+  <iframe id="g2" width="420" height="900"></iframe>
+</div>
+<script>
+(function () {
+  var A = [{ name: 'a-3mb.bin', size: 3 * 1024 * 1024 },
+           { name: 'b-1mb.bin', size: 1 * 1024 * 1024 },
+           { name: 'c-48mb.bin', size: 48 * 1024 * 1024 }];
+  var logEl = document.getElementById('log');
+  var lines = [];
+  var checks = [];
+  function log(m) { lines.push(m); logEl.textContent = lines.join('\n'); }
+  function check(label, ok) {
+    checks.push({ label: label, ok: !!ok });
+    log((ok ? 'PASS ' : 'FAIL ') + label);
+  }
+  function until(fn, timeout, label) {
+    var start = Date.now();
+    return new Promise(function (resolve, reject) {
+      (function tick() {
+        var v = null;
+        try { v = fn(); } catch (e) { v = null; }
+        if (v) { resolve(v); return; }
+        if (Date.now() - start > timeout) { reject(new Error('timeout: ' + label)); return; }
+        setTimeout(tick, 100);
+      }());
+    });
+  }
+  function report(p) {
+    p.checks = checks;
+    p.pass = checks.every(function (c) { return c.ok; });
+    log('RESULT ' + JSON.stringify(p));
+    return fetch('/__test', { method: 'PUT', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(p) }).catch(function () {});
+  }
+  function docOf(id) { return document.getElementById(id).contentDocument; }
+  function ready(doc) { return doc && doc.documentElement.getAttribute('data-dt-ready') === '1'; }
+  // v6：提示在常驻状态栏 #dt-statusbar 里（文本在 #dt-status-text，状态写在 class 上：is-busy / is-ok / is-warn / is-relay）
+  function barOf(doc) { return doc && doc.getElementById('dt-statusbar'); }
+  function statusOf(doc) { return barOf(doc) ? barOf(doc).textContent : ''; }
+  function statusKind(doc) {
+    var cls = barOf(doc) ? barOf(doc).className : '';
+    return /is-(busy|ok|warn|relay)/.test(cls) ? RegExp.$1 : 'info';
+  }
+  // "看得见"要真算数：元素有字、自己没被 hidden、祖先也没被 hidden（上一版的提示就是被祖先藏掉的）
+  function statusVisible(doc) {
+    var bar = barOf(doc);
+    if (!bar || !bar.textContent.trim() || bar.hidden || bar.offsetParent === null) { return false; }
+    for (var node = bar.parentElement; node; node = node.parentElement) { if (node.hidden) { return false; } }
+    return true;
+  }
+  // 事件消息会短暂盖在基态上，所以判断基态时等它过去
+  function untilStatus(doc, re, timeout, label) {
+    return until(function () { return re.test(statusOf(doc)) ? statusOf(doc) : ''; }, timeout, label);
+  }
+  function sleep(ms) { return new Promise(function (resolve) { setTimeout(resolve, ms); }); }
+  // 事件消息只盖 3.5~6 秒；等它过去后读到的一定是基态
+  function baseOf(doc) { return sleep(6500).then(function () { return statusOf(doc); }); }
+  function rows(doc, sel) { return doc.querySelectorAll(sel + ' .dt-item'); }
+  function metaOf(li) { return li.querySelector('.dt-item__meta').textContent; }
+  function inject(doc, list) {
+    var dt = new DataTransfer();
+    list.forEach(function (s) {
+      var bytes = new Uint8Array(s.size);
+      for (var i = 0; i < Math.min(4096, s.size); i += 1) { bytes[i] = i & 255; }
+      dt.items.add(new File([bytes], s.name));
+    });
+    var input = doc.getElementById('dt-file-input');
+    input.files = dt.files;
+    input.dispatchEvent(new Event('change'));
+  }
+  function waitCode(doc) {
+    return until(function () {
+      var el = doc.getElementById('dt-code');
+      var t = el ? el.textContent.trim() : '';
+      return t && t !== '------' ? t : '';
+    }, 10000, 'room code');
+  }
+  function dlRow(doc, i) { return rows(doc, '#dt-download-list')[i]; }
+  function dlMeta(doc, i) { var r = dlRow(doc, i); return r ? metaOf(r) : ''; }
+  function dlBtn(doc, i) { var r = dlRow(doc, i); return r ? r.querySelector('.dt-btn') : null; }
+  function clickDownload(doc, index) { dlBtn(doc, index).click(); }
+  function untilDlMeta(doc, i, re, timeout, label) {
+    return until(function () { var m = dlMeta(doc, i); return re.test(m) ? m : ''; }, timeout, label);
+  }
+  function consentRelay(doc) {
+    var okBtn = doc.getElementById('dt-relay-ok');
+    if (okBtn && !okBtn.hidden) { okBtn.click(); return; }
+    var box = doc.getElementById('dt-relay');
+    if (box && !box.checked) { box.click(); }
+  }
+  function health() {
+    return fetch('/tools/api/health', { cache: 'no-store' }).then(function (r) { return r.json(); })
+      .catch(function () { return {}; });
+  }
+
+  var t0 = Date.now();
+  // 排查用：?only=eh 跳过前面的直连阶段（要等 100 秒）；不带 only 或 ?only=all 就是全跑
+  // 阶段 I（双路径架构）只在全量跑时执行
+  var ONLY = new URLSearchParams(location.search).get('only') || '';
+  var SKIP_AD = !!ONLY && ONLY !== 'all';
+
+  (async function () {
+    try {
+      var code = '', code2 = '', code3 = '', code4 = '', code5 = '', code6 = '', mbps = 0;
+      if (!SKIP_AD) {
+      // ── 阶段 A：分享模式 ─────────────────────────────
+      await until(function () { return ready(docOf('host')); }, 8000, 'host ready');
+      check('开局只看到两选一，没有二维码', docOf('host').getElementById('dt-pair').hidden === true);
+
+      docOf('host').getElementById('dt-mode-share').click();
+      var code = await waitCode(docOf('host'));
+      var codeAt = Date.now();
+      check('选「分享文件给对方」后出码：' + code, true);
+      check('出码后提示看得见：' + statusOf(docOf('host')),
+        statusVisible(docOf('host')) && /让对方扫码/.test(statusOf(docOf('host'))));
+      check('发文件的一方能看见「走服务器中转」的许可勾（默认关）',
+        docOf('host').getElementById('dt-relay-row').hidden === false &&
+        docOf('host').getElementById('dt-relay').checked === false);
+
+      inject(docOf('host'), A);
+      await until(function () { return rows(docOf('host'), '#dt-share-list').length === A.length; },
+        8000, 'share list');
+      check('分享清单 3 个文件', true);
+
+      document.getElementById('g1').src = '/tools/lan-share/?r=' + code;
+      await until(function () { return ready(docOf('g1')); }, 10000, 'g1 ready');
+      await untilStatus(docOf('g1'), /正在连接|已连接/, 8000, 'g1 has status');
+      check('扫码进来就有看得见的提示：' + statusOf(docOf('g1')), statusVisible(docOf('g1')));
+      document.getElementById('g2').src = '/tools/lan-share/?r=' + code;
+      await until(function () { return ready(docOf('g2')); }, 10000, 'g2 ready');
+
+      await until(function () {
+        return rows(docOf('g1'), '#dt-download-list').length === A.length &&
+               rows(docOf('g2'), '#dt-download-list').length === A.length;
+      }, 30000, 'download lists');
+      check('两台手机都看到 3 个可下载文件', true);
+      check('手机端不显示房主的选文件按钮',
+        docOf('g1').getElementById('dt-share').hidden === true &&
+        docOf('g1').getElementById('dt-downloads').hidden === false);
+      check('扫码方看不到「走服务器中转」的许可勾（只有发文件的一方能拍板）',
+        docOf('g1').getElementById('dt-relay-row').hidden === true);
+      await untilStatus(docOf('g1'), /已连接/, 8000, 'g1 connected text');
+      check('扫码方的状态栏显示已连接：' + statusOf(docOf('g1')),
+        statusVisible(docOf('g1')) && statusKind(docOf('g1')) === 'ok');
+      check('访客端界面不出现"电脑"字样',
+        docOf('g1').getElementById('dt-app').textContent.indexOf('电脑') < 0);
+      check('超过一个文件时有「全部下载」', docOf('g1').getElementById('dt-dl-all').hidden === false);
+
+      // 手机 1 点第一个文件：点一下就开始，下完自动存
+      clickDownload(docOf('g1'), 0);
+      var mA1 = await untilDlMeta(docOf('g1'), 0, /已下载|失败|中断/, 20000, 'g1 download');
+      check('手机点一下文件名就能下载：' + mA1, /已下载/.test(mA1));
+      check('下完行上是「再存一次」（已经存过一次，不用再点）',
+        dlBtn(docOf('g1'), 0).textContent === '再存一次');
+      var sendTag = (function () {
+        var r = docOf('host').querySelector('#dt-progress .dt-tag');
+        return r ? r.textContent : '';
+      })();
+      check('发送方进度行显示设备号：' + sendTag, /设备\s*\d+\s*·/.test(sendTag));
+
+      // 手机 2 点第二个文件
+      clickDownload(docOf('g2'), 1);
+      await untilDlMeta(docOf('g2'), 1, /已下载|失败|中断/, 20000, 'g2 download');
+      check('第二台设备拉另一个文件互不影响：' + dlMeta(docOf('g2'), 1),
+        /1\.0 MB · 已下载/.test(dlMeta(docOf('g2'), 1)));
+
+      await until(function () {
+        var host = rows(docOf('host'), '#dt-progress');
+        return host.length >= 2 && metaOf(host[0]).indexOf('已发送') >= 0;
+      }, 10000, 'host sent');
+      check('房主侧两条都显示已发送', true);
+
+      // 连点两行：先点的在下，后点的进队列；下载在跑时行上就有「取消」
+      clickDownload(docOf('g1'), 2);                    // 48MB，直连回环也要传一会儿
+      await untilDlMeta(docOf('g1'), 2, /接收中|下载中/, 15000, 'big receiving');
+      clickDownload(docOf('g1'), 1);                    // g1 还没下过它 → 排队
+      await sleep(300);
+      check('下载在跑时再点一个文件：它进入队列显示「排队中」：' + dlMeta(docOf('g1'), 1),
+        /排队中/.test(dlMeta(docOf('g1'), 1)) && dlBtn(docOf('g1'), 1).textContent === '排队中');
+      check('正在下载的那一行，行上就是「取消」', dlBtn(docOf('g1'), 2).textContent === '取消');
+      dlBtn(docOf('g1'), 2).click();                    // 行内取消：只停这一个
+      await untilDlMeta(docOf('g1'), 2, /已取消/, 8000, 'g1 cancelled');
+      check('行内取消后显示已取消，且可以再试：' + dlMeta(docOf('g1'), 2),
+        /已取消/.test(dlMeta(docOf('g1'), 2)) && dlBtn(docOf('g1'), 2).textContent === '重试');
+      await untilDlMeta(docOf('g1'), 1, /已下载|失败|中断/, 20000, 'queued runs next');
+      check('取消一个不影响排队里的下一个：' + dlMeta(docOf('g1'), 1), /已下载/.test(dlMeta(docOf('g1'), 1)));
+
+      // 「全部下载」：剩下的没下过的行一次排完
+      docOf('g1').getElementById('dt-dl-all').click();
+      await untilDlMeta(docOf('g1'), 2, /已下载|失败|中断/, 60000, 'dl-all finishes');
+      check('「全部下载」把剩下的也下完：' + dlMeta(docOf('g1'), 2), /已下载/.test(dlMeta(docOf('g1'), 2)));
+
+      await until(function () {
+        var items = rows(docOf('host'), '#dt-progress');
+        var last = items[items.length - 1];
+        return last && metaOf(last).indexOf('发送中') < 0;
+      }, 6000, 'host settled').then(function () { return true; }).catch(function () { return false; });
+      check('取消后房主侧不停在发送中', (function () {
+        var items = rows(docOf('host'), '#dt-progress');
+        var last = items[items.length - 1];
+        return last && metaOf(last).indexOf('发送中') < 0;
+      }()));
+
+      // 已经连上的连接，过了 12 秒限时也不该冒出"连不上"——验证连接限时器清理到位（回归：限时器误报）
+      await sleep(Math.max(0, codeAt + 13500 - Date.now()));
+      var hostNow = statusOf(docOf('host'));
+      check('连上 12 秒后房主提示仍是"已连接"，没有被限时器改写成连不上：' + hostNow,
+        /已连接/.test(hostNow) && statusKind(docOf('host')) === 'ok' && !/连不上|互访|互连|不在同一个网络/.test(hostNow));
+      var guestBase = await baseOf(docOf('g2'));
+      check('扫码方基态也是"已连接"：' + guestBase, /已连接/.test(guestBase));
+
+      // ── 阶段 B：接收模式 ─────────────────────────────
+      var stamp = 'fresh=' + Date.now();
+      document.getElementById('host').src = '/tools/lan-share/?' + stamp;
+      await until(function () {
+        var d = docOf('host');
+        return d && ready(d) && d.location.search.indexOf(stamp) >= 0;
+      }, 15000, 'host reload');
+      docOf('host').getElementById('dt-mode-receive').click();
+      var code2 = await until(function () {
+        var el = docOf('host').getElementById('dt-code');
+        var t = el ? el.textContent.trim() : '';
+        return t && t !== '------' && t !== code ? t : '';
+      }, 10000, 'receive code');
+      check('选「接收对方的文件」后出新码：' + code2, true);
+
+      document.getElementById('g1').src = '/tools/lan-share/?r=' + code2 + '&t=' + Date.now();
+      await until(function () {
+        var doc = docOf('g1');
+        return ready(doc) && doc.getElementById('dt-upload').hidden === false;
+      }, 15000, 'g1 upload mode');
+      check('手机端进入「传文件给电脑」界面', true);
+
+      // 连上前先选文件：进入待发队列，连上后自动发出
+      inject(docOf('g1'), [{ name: 'up-2mb.bin', size: 2 * 1024 * 1024 },
+                           { name: 'up-1mb.bin', size: 1024 * 1024 }]);
+      await until(function () { return docOf('host').getElementById('dt-request').hidden === false; },
+        15000, 'request card');
+      check('连上前选好的文件连上后自动发出（电脑收到确认卡）', true);
+      var beforeRows = rows(docOf('host'), '#dt-progress').length;
+      check('未点接收前电脑上没有文件', beforeRows === 0);
+      var reqTitle = docOf('host').getElementById('dt-req-title').textContent;
+      check('确认卡写明哪台设备、几个文件：' + reqTitle, /设备\s*\d+\s*想发来 2 个文件/.test(reqTitle));
+
+      docOf('host').getElementById('dt-accept').click();
+      await until(function () {
+        var items = rows(docOf('host'), '#dt-progress');
+        return items.length >= 2 && metaOf(items[1]).indexOf('接收完成') >= 0;
+      }, 25000, 'host received');
+      check('同意后电脑收到两个文件：' + metaOf(rows(docOf('host'), '#dt-progress')[0]), true);
+
+      // 再发一次并拒绝
+      inject(docOf('g1'), [{ name: 'up-again.bin', size: 256 * 1024 }]);
+      await until(function () { return docOf('host').getElementById('dt-request').hidden === false; },
+        15000, 'request 2');
+      docOf('host').getElementById('dt-decline').click();
+      await until(function () { return statusOf(docOf('g1')).indexOf('没有接收') >= 0; }, 8000, 'declined');
+      check('拒绝后手机端有明确提示：' + statusOf(docOf('g1')), true);
+
+      // ── 阶段 C：吞吐基准（本机回环，只量代码开销，不含 WiFi）──
+      var benchStamp = 'bench=' + Date.now();
+      document.getElementById('host').src = '/tools/lan-share/?' + benchStamp;
+      await until(function () {
+        var d = docOf('host');
+        return d && ready(d) && d.location.search.indexOf(benchStamp) >= 0;
+      }, 15000, 'host reload for bench');
+      docOf('host').getElementById('dt-mode-share').click();
+      var code3 = await until(function () {
+        var el = docOf('host').getElementById('dt-code');
+        var t = el ? el.textContent.trim() : '';
+        return t && t !== '------' && t !== code2 ? t : '';
+      }, 10000, 'bench code');
+      inject(docOf('host'), [{ name: 'bench-32mb.bin', size: 32 * 1024 * 1024 }]);
+
+      document.getElementById('g1').src = '/tools/lan-share/?r=' + code3 + '&b=' + Date.now();
+      await until(function () {
+        return rows(docOf('g1'), '#dt-download-list').length === 1;
+      }, 25000, 'bench list');
+
+      var t1 = Date.now();
+      clickDownload(docOf('g1'), 0);
+      await untilDlMeta(docOf('g1'), 0, /已下载|失败|中断/, 60000, 'bench transfer');
+      var secs = (Date.now() - t1) / 1000;
+      var mbps = 32 / Math.max(0.05, secs);
+      check('吞吐基准（本机回环）：' + mbps.toFixed(1) + ' MB/s（' + secs.toFixed(2) + 's / 32MB）', mbps > 5);
+      }
+
+      // ── 阶段 D：失败路径——每一种"传不了"都要有对应的、看得见的提示 ──────────────
+      // 做法是故障注入：dttest=nodirect 让页面不发起、也不接受直连（两端走到诊断），
+      // dttest=other 让联调服务把访客冒充成另一个出口地址（服务端据此判定"不同网络"）。
+      // 这一组还要加 dttest=norelay：假装服务端没开中转，才验得到"没有中转可用时的诊断提示"；
+      // 有中转可用时的行为（同意后改走中转）在阶段 E 起验。
+      function reloadHost(tag, flags) {
+        var stamp = tag + '=' + Date.now();
+        document.getElementById('host').src = '/tools/lan-share/?' + stamp + (flags ? '&dttest=' + flags : '');
+        return until(function () {
+          var d = docOf('host');
+          return d && ready(d) && d.location.search.indexOf(stamp) >= 0;
+        }, 15000, 'host reload ' + tag);
+      }
+      async function newShareCode(tag, flags) {
+        await reloadHost(tag, flags);
+        docOf('host').getElementById('dt-mode-share').click();
+        return waitCode(docOf('host'));
+      }
+      function openGuest(id, query) {
+        var stamp = 'x=' + Date.now();
+        document.getElementById(id).src = '/tools/lan-share/?' + query + '&' + stamp;
+        // 要等新文档到位：旧文档也带着 data-dt-ready，只看它会在页面还没换的时候误判
+        return until(function () {
+          var d = docOf(id);
+          return d && d.location.search.indexOf(stamp) >= 0 && ready(d);
+        }, 12000, id + ' ready');
+      }
+
+      // 失败路径最怕"不知道卡在哪一步"：每秒把三端状态栏记一笔，随报告带出来
+      var trace = [];
+      var errors = [];
+      function brief(doc) {
+        var d = null;
+        try { d = doc.location.search.slice(1, 22); } catch (e) { d = '?'; }
+        return '[' + d + ' ' + statusKind(doc) + '] ' + statusOf(doc).trim().replace(/\s+/g, ' ').slice(0, 46);
+      }
+      // 三个页面里的运行时报错也记进轨迹：页面里哪一步抛了异常，光看服务端日志是看不出来的
+      function hookErrors(id) {
+        var doc = docOf(id);
+        var win = doc && doc.defaultView;
+        if (!win || !doc.documentElement || win.__hooked) { return; }
+        win.__hooked = true;
+        win.addEventListener('error', function (ev) {
+          errors.push(((Date.now() - t0) / 1000).toFixed(1) + 's ' + id + ' error: ' + ev.message + ' @' + String(ev.filename || '').slice(-10) + ':' + ev.lineno);
+        });
+        win.addEventListener('unhandledrejection', function (ev) {
+          errors.push(((Date.now() - t0) / 1000).toFixed(1) + 's ' + id + ' unhandled: ' + String(ev.reason && (ev.reason.message || ev.reason) || ev.reason));
+        });
+        var origErr = win.console.error;
+        win.console.error = function () {
+          var parts = Array.prototype.map.call(arguments, function (a) { return a && a.stack ? a.stack.split('\n').slice(0, 2).join(' | ') : String(a); });
+          errors.push(((Date.now() - t0) / 1000).toFixed(1) + 's ' + id + ' console.error: ' + parts.join(' ').slice(0, 300));
+          return origErr.apply(this, arguments);
+        };
+      }
+      setInterval(function () {
+        ['host', 'g1', 'g2'].forEach(hookErrors);
+        trace.push(((Date.now() - t0) / 1000).toFixed(1) + 's H: ' + brief(docOf('host')) +
+          ' || g1: ' + brief(docOf('g1')) + ' || g2: ' + brief(docOf('g2')));
+        if (trace.length > 90) { trace.shift(); }
+      }, 1000);
+
+      if (!SKIP_AD) {
+      // D1 对方明确关页面
+      var code4 = await newShareCode('d1');
+      await openGuest('g1', 'r=' + code4);
+      await untilStatus(docOf('g1'), /已连接/, 30000, 'd1 connected');
+      document.getElementById('host').src = 'about:blank';
+      var t1 = await untilStatus(docOf('g1'), /已关闭/, 12000, 'd1 host gone');
+      check('对方关页面后，访客立刻看到"页面已关闭"：' + t1,
+        statusVisible(docOf('g1')) && statusKind(docOf('g1')) === 'warn');
+      check('此时访客有"重新开始"可点', docOf('g1').getElementById('dt-reset').hidden === false);
+      // 对方消失后浏览器还会补报"连接关闭 / 连接失败"，不能把已经写对的提示改写成"网络禁止互连"之类的诊断
+      await sleep(7000);
+      check('7 秒后仍是"页面已关闭"，没有被后续的连接事件改写成别的：' + statusOf(docOf('g1')).trim(),
+        /已关闭/.test(statusOf(docOf('g1'))) && statusKind(docOf('g1')) === 'warn');
+
+      // D2 不同网络 + 直连不上（且没有中转可用）
+      var code5 = await newShareCode('d2', 'nodirect,norelay');
+      await openGuest('g1', 'r=' + code5 + '&dttest=nodirect,other,norelay');
+      var slow2 = await untilStatus(docOf('g1'), /有点慢/, 17000, 'd2 slow hint');
+      check('等了 12 秒还没连上：先提示"有点慢"和自查项，不下结论：' + slow2,
+        statusKind(docOf('g1')) === 'busy' && /同一个 WiFi/.test(slow2));
+      var tH2 = await untilStatus(docOf('host'), /不在同一个网络/, 15000, 'd2 host diag');
+      var tG2 = await untilStatus(docOf('g1'), /不在同一个网络/, 15000, 'd2 guest diag');
+      check('不同网络：房主到 20 秒得到诊断和出路：' + tH2,
+        statusKind(docOf('host')) === 'warn' && /同一个 WiFi 或热点/.test(tH2));
+      check('不同网络：访客到 20 秒得到诊断和出路：' + tG2,
+        statusKind(docOf('g1')) === 'warn' && /重新扫码/.test(tG2));
+
+      // D3 同一网络但被隔离（校园 / 酒店 WiFi），且没有中转可用
+      var code6 = await newShareCode('d3', 'nodirect,norelay');
+      await openGuest('g1', 'r=' + code6 + '&dttest=nodirect,norelay');
+      var tH3 = await untilStatus(docOf('host'), /互连/, 22000, 'd3 host diag');
+      var tG3 = await untilStatus(docOf('g1'), /互连/, 22000, 'd3 guest diag');
+      check('同网络被隔离：房主得到"不允许设备互连"和热点出路', /热点/.test(tH3) && statusKind(docOf('host')) === 'warn');
+      check('同网络被隔离：访客得到"不允许设备互连"和热点出路', /热点/.test(tG3) && statusKind(docOf('g1')) === 'warn');
+
+      // D4 配对码不存在 / 已过期 → 退回开局，能改码重试
+      await openGuest('g1', 'r=999999');
+      var t4 = await untilStatus(docOf('g1'), /不对或已过期/, 8000, 'd4 bogus code');
+      check('配对码不对：说明原因并给出路：' + t4, statusKind(docOf('g1')) === 'warn' && statusVisible(docOf('g1')));
+      check('配对码不对时退回开局界面（输入框还在）：' ,
+        docOf('g1').getElementById('dt-choose').hidden === false &&
+        docOf('g1').getElementById('dt-code-input') !== null);
+      check('房主端界面不出现"电脑"字样', docOf('host').getElementById('dt-app').textContent.indexOf('电脑') < 0);
+      check('阶段 A 留下的旧页面，对方离开后一直显示"页面已关闭"（没被补报的连接失败改写）：' +
+        statusOf(docOf('g2')).trim(), /已关闭/.test(statusOf(docOf('g2'))));
+      }
+
+      // ── 阶段 E~H：服务器中转 ───────────────────────────────────────────────
+      // 直连连不上时，由发文件的一方决定是否改走服务器中转（页面上的勾，默认关）。
+      // 这一组最要紧的一条：服务器上只能有密文。
+      // 做法是在页面里装探针，把每一次上传的请求体记下来，再在里面找明文特征
+      // （测试文件开头 4096 字节是 0,1,2,…,255 循环；密文里出现"连续 256 字节递增"的概率当 0）。
+      // 注意：这段代码在父页面里运行，不能用 instanceof 判断子页面传来的对象（跨页面时永远是 false）
+      function spyUploads(doc) {
+        var win = doc.defaultView;
+        if (win.__puts) { return; }
+        win.__puts = [];
+        var proto = win.XMLHttpRequest.prototype;
+        var origOpen = proto.open;
+        var origSend = proto.send;
+        proto.open = function (method, url) { this.__m = method; this.__u = String(url); return origOpen.apply(this, arguments); };
+        proto.send = function (body) {
+          var isBuf = !!body && Object.prototype.toString.call(body) === '[object ArrayBuffer]';
+          if (this.__m === 'PUT' && /\/blobs\/[0-9a-f]+\?/.test(this.__u || '') && isBuf) {
+            win.__puts.push({ url: this.__u, bytes: new win.Uint8Array(body) });
+          }
+          return origSend.apply(this, arguments);
+        };
+      }
+      function putsOf(doc) { return doc.defaultView.__puts || []; }
+      function hasPlain(bytes) {
+        for (var i = 0; i + 256 <= bytes.length; i++) {
+          if (bytes[i] !== 0 || bytes[i + 1] !== 1 || bytes[i + 2] !== 2) { continue; }
+          var ok = true;
+          for (var j = 3; j < 256; j++) { if (bytes[i + j] !== j) { ok = false; break; } }
+          if (ok) { return true; }
+        }
+        return false;
+      }
+      function lastMeta(doc) {
+        var r = rows(doc, '#dt-progress');
+        return r.length ? metaOf(r[r.length - 1]) : '';
+      }
+      function untilLastMeta(doc, re, timeout, label) {
+        return until(function () { var m = lastMeta(doc); return re.test(m) ? m : ''; }, timeout, label);
+      }
+      var R = [{ name: 'r-2m5.bin', size: 2.5 * 1024 * 1024 },
+               { name: 'r-0kb.bin', size: 0 },
+               { name: 'r-3mb.bin', size: 3 * 1024 * 1024 },
+               { name: 'r-48mb.bin', size: 48 * 1024 * 1024 }];
+      var FLAGS = 'nodirect,fastrelay,slowrelay';
+
+      // E 分享经中转：先等许可，同意后才走
+      var code7 = await newShareCode('e', FLAGS);
+      spyUploads(docOf('host'));
+      inject(docOf('host'), R);
+      await openGuest('g1', 'r=' + code7 + '&dttest=' + FLAGS);
+      await openGuest('g2', 'r=' + code7 + '&dttest=' + FLAGS);
+      var tE = await untilStatus(docOf('host'), /可改用服务器中转/, 15000, 'e host relay-able');
+      check('两台都直连不上：房主看到"可改用服务器中转"和出路，而不是自己改了：' + tE,
+        statusKind(docOf('host')) === 'relay' && statusVisible(docOf('host')));
+      check('房主这时有「允许中转」可点', docOf('host').getElementById('dt-relay-ok').hidden === false);
+      var tEw = await untilStatus(docOf('g1'), /等对方允许服务器中转/, 8000, 'e g1 waiting');
+      check('访客在等：提示等对方允许中转，并给了直连的出路：' + tEw,
+        statusKind(docOf('g1')) === 'busy' && /热点|WiFi/.test(tEw));
+      await sleep(2000);
+      check('房主没同意之前：一个字节都不上传（' + putsOf(docOf('host')).length + ' 次上传）',
+        putsOf(docOf('host')).length === 0);
+
+      var codeBeforeConsent = docOf('host').getElementById('dt-code').textContent.trim();
+      docOf('host').getElementById('dt-relay-ok').click();
+      check('点「允许中转」后勾选框跟着亮', docOf('host').getElementById('dt-relay').checked === true);
+      check('同意后配对码不变：' + codeBeforeConsent,
+        docOf('host').getElementById('dt-code').textContent.trim() === codeBeforeConsent);
+      var tEg = await untilStatus(docOf('g1'), /速度较慢/, 15000, 'e g1 relay');
+      check('同意后经中转连上，访客状态栏明示"速度较慢"：' + tEg,
+        statusKind(docOf('g1')) === 'relay' && statusVisible(docOf('g1')) && /已连接/.test(tEg));
+      await until(function () {
+        return rows(docOf('g1'), '#dt-download-list').length === R.length &&
+               rows(docOf('g2'), '#dt-download-list').length === R.length;
+      }, 12000, 'e lists');
+      check('两台访客都经信令拿到了文件清单', true);
+      var hostNow2 = await untilStatus(docOf('host'), /走服务器中转/, 12000, 'e host relay kind');
+      check('房主侧标明走的是服务器中转：' + hostNow2,
+        statusKind(docOf('host')) === 'relay' && /已连接/.test(hostNow2));
+
+      clickDownload(docOf('g1'), 0);
+      var mE1 = await untilDlMeta(docOf('g1'), 0, /已下载|不完整|中断|失败/, 30000, 'e g1 file1');
+      var mEh = await untilLastMeta(docOf('host'), /已发送|取消|没成功|未完成/, 15000, 'e host file1');
+      check('访客点一下就经中转收到文件（2.5MB，跨分块边界）：' + mE1, /2\.5 MB · 已下载/.test(mE1));
+      check('房主侧对应条目显示已发送：' + mEh, /已发送/.test(mEh));
+      var hitPlain = putsOf(docOf('host')).filter(function (p) { return hasPlain(p.bytes); });
+      check('上传的请求体里找不到明文（服务器上只有密文）：共 ' + putsOf(docOf('host')).length + ' 次上传，命中 ' + hitPlain.length + ' 次' +
+        (hitPlain.length ? '，第一次命中的请求 ' + hitPlain[0].url.slice(0, 60) : ''),
+        putsOf(docOf('host')).length > 0 && hitPlain.length === 0);
+      var putsBefore = putsOf(docOf('host')).length;
+      clickDownload(docOf('g2'), 0);
+      var mE2 = await untilDlMeta(docOf('g2'), 0, /已下载|不完整|中断|失败/, 30000, 'e g2 file1');
+      check('第二台下载同一个文件也收到：' + mE2, /2\.5 MB · 已下载/.test(mE2));
+      await sleep(1500);
+      check('同一个文件只上传一次，多台设备共用（没有重复上传）', putsOf(docOf('host')).length === putsBefore);
+
+      clickDownload(docOf('g1'), 1);
+      var mE0 = await untilDlMeta(docOf('g1'), 1, /已下载|失败|中断|不完整/, 15000, 'e empty file');
+      check('0 字节的空文件也能经中转收到：' + mE0, /已下载/.test(mE0));
+
+      // 收回许可：正在传的中断、服务器上的密文删掉、访客回到"等允许"
+      // 两台同时取同一个文件：先发的一方还在上传时第二台也来要 → 触发第二次上传。
+      // 收回许可后两份密文都得删掉（回归：只记最后一份会漏掉先传完的）。
+      clickDownload(docOf('g1'), 3);                    // 48MB + slowrelay：先加密上传，传完才轮到下
+      await until(function () { return /上传中/.test(lastMeta(docOf('host'))); }, 30000, 'e host uploading');
+      clickDownload(docOf('g2'), 3);
+      await until(function () {
+        return Array.prototype.filter.call(rows(docOf('host'), '#dt-progress'),
+          function (r) { return /上传中/.test(metaOf(r)); }).length >= 2;
+      }, 30000, 'e two concurrent uploads');
+      check('两台同时取同一文件：两份上传并发进行（各自占用一份密文）', true);
+      docOf('host').getElementById('dt-relay').click();  // 收回许可
+      var mOff = await untilDlMeta(docOf('g1'), 3, /已取消|中断|停止|失败/, 12000, 'e row settled');
+      check('收回许可：下载中断，那一行收尾为可以再试：' + mOff,
+        dlBtn(docOf('g1'), 3).textContent === '重试');
+      var mOff2 = await untilDlMeta(docOf('g2'), 3, /已取消|中断|停止|失败/, 12000, 'e row2 settled');
+      check('另一台并发下载的同一行同样收尾：' + mOff2,
+        dlBtn(docOf('g2'), 3).textContent === '重试');
+      var tOff = await untilStatus(docOf('g1'), /等对方允许服务器中转/, 10000, 'e guest waits again');
+      check('收回许可后访客回到"等对方允许服务器中转"：' + tOff, statusKind(docOf('g1')) === 'busy');
+      await until(function () {
+        return health().then(function (h) { return h.blobs === 0; });
+      }, 12000, 'e blobs purged');
+      check('收回许可后服务器上的密文全部删掉（/health blobs=0）', true);
+      var putsAtOff = putsOf(docOf('host')).length;
+      await sleep(1500);
+      check('收回许可后没有新的上传分片', putsOf(docOf('host')).length === putsAtOff);
+
+      // 再允许：同码恢复，没下完的能重试
+      docOf('host').getElementById('dt-relay').click();
+      await untilStatus(docOf('g1'), /已连接/, 15000, 'e reconnect');
+      check('再次允许后同码恢复连接', statusKind(docOf('g1')) === 'relay');
+      dlBtn(docOf('g1'), 3).click();                    // 点「重试」重新下 48MB（要先等重传完才开始收）
+      await untilDlMeta(docOf('g1'), 3, /等对方上传|接收中|下载中/, 30000, 'e retry starts');
+      docOf('g1').getElementById('dt-dl-all').click();  // 顺带把没下过的 3MB 也排上
+      var mE3 = await untilDlMeta(docOf('g1'), 3, /已下载|失败|中断/, 90000, 'e retry done');
+      check('恢复后重试能下完 48MB：' + mE3, /已下载/.test(mE3));
+      var mE2b = await untilDlMeta(docOf('g1'), 2, /已下载|失败|中断/, 30000, 'e dl-all tail');
+      check('「全部下载」把剩下没下过的也排完：' + mE2b, /已下载/.test(mE2b));
+
+      // F 接收经中转：扫码方是发文件的一方，许可勾在它那边
+      await reloadHost('f', FLAGS);
+      docOf('host').getElementById('dt-mode-receive').click();
+      var code8 = await waitCode(docOf('host'));
+      await openGuest('g1', 'r=' + code8 + '&dttest=' + FLAGS);
+      spyUploads(docOf('g1'));
+      var tF = await untilStatus(docOf('g1'), /可改用服务器中转/, 15000, 'f guest relay-able');
+      check('接收模式：扫码方（发文件的一方）看到"可改用服务器中转"：' + tF,
+        statusKind(docOf('g1')) === 'relay');
+      check('许可勾也出现在扫码方这边', docOf('g1').getElementById('dt-relay-row').hidden === false);
+      inject(docOf('g1'), R.slice(0, 2));               // 连上前先选好：进了待发队列
+      await sleep(2000);
+      check('没同意没连上前：一个字节都不上传（' + putsOf(docOf('g1')).length + ' 次）',
+        putsOf(docOf('g1')).length === 0);
+      consentRelay(docOf('g1'));
+      var titleF = await until(function () {
+        var d = docOf('host');
+        return d.getElementById('dt-request').hidden ? '' : d.getElementById('dt-req-title').textContent;
+      }, 20000, 'f confirm card');
+      check('连上后待发队列自动发出：确认卡写明哪台设备、几个文件：' + titleF,
+        /设备\s*\d+\s*想发来 2 个文件/.test(titleF));
+      check('没点接收之前：对方一个字节都没上传，这边也没有文件',
+        putsOf(docOf('g1')).length === 0 && rows(docOf('host'), '#dt-progress').length === 0);
+      docOf('host').getElementById('dt-accept').click();
+      // 第一批是两个文件（2.5MB + 0 字节）：要等两个都收完，再逐行核对
+      await until(function () {
+        var r = rows(docOf('host'), '#dt-progress');
+        return r.length === 2 && /接收完成|不完整|失败/.test(metaOf(r[1]));
+      }, 40000, 'f host received');
+      var rowF0 = metaOf(rows(docOf('host'), '#dt-progress')[0]);
+      var rowF1 = metaOf(rows(docOf('host'), '#dt-progress')[1]);
+      check('点接收后经中转收到文件：' + rowF0, /2\.5 MB · 接收完成/.test(rowF0));
+      check('第二份（0 字节）也到了：' + rowF1, /接收完成/.test(rowF1) && !/失败|不完整/.test(rowF1));
+      var mFg = await untilLastMeta(docOf('g1'), /已发送|没收到|取消/, 12000, 'f guest sent');
+      check('发送方收到"下载完成"的回执后才显示已发送：' + mFg, /已发送/.test(mFg));
+      check('接收模式下上传的请求体里同样找不到明文',
+        putsOf(docOf('g1')).length > 0 && !putsOf(docOf('g1')).some(function (p) { return hasPlain(p.bytes); }));
+
+      var putsF = putsOf(docOf('g1')).length;
+      inject(docOf('g1'), [R[2]]);
+      await until(function () { return docOf('host').getElementById('dt-request').hidden === false; }, 12000, 'f card 2');
+      docOf('host').getElementById('dt-decline').click();
+      var tFd = await untilStatus(docOf('g1'), /没有接收/, 8000, 'f declined');
+      check('经中转被拒绝：对方明确知道：' + tFd, true);
+      await sleep(1500);
+      check('被拒绝后对方没有偷偷上传', putsOf(docOf('g1')).length === putsF);
+
+      docOf('host').getElementById('dt-auto').click();
+      inject(docOf('g1'), [R[2]]);
+      await until(function () {
+        var r = rows(docOf('host'), '#dt-progress');
+        return r.length === 3 && /接收完成|不完整|失败/.test(metaOf(r[2]));
+      }, 40000, 'f auto receive');
+      check('勾了自动接收：不再弹确认卡，直接收到', docOf('host').getElementById('dt-request').hidden === true &&
+        /3\.0 MB · 接收完成/.test(lastMeta(docOf('host'))));
+
+      // 上传中途收回许可：传输立刻停、已传的密文删掉、接收方回到"等允许"
+      inject(docOf('g1'), [R[3]]);                      // 48MB + slowrelay：还在上传中
+      await until(function () { return /上传中/.test(lastMeta(docOf('g1'))); }, 30000, 'f guest uploading');
+      docOf('g1').getElementById('dt-relay').click();   // 发文件的一方收回许可
+      var mFu = await untilLastMeta(docOf('g1'), /已取消|中断|停止/, 10000, 'f upload stopped');
+      check('上传中途收回许可：发送方这边收尾：' + mFu, /已取消|中断|停止/.test(mFu));
+      await until(function () {
+        return health().then(function (h) { return h.blobs === 0; });
+      }, 12000, 'f blobs purged');
+      check('收回许可后服务器上的密文删掉（/health blobs=0）', true);
+      var putsAtOff2 = putsOf(docOf('g1')).length;
+      await sleep(1500);
+      check('收回许可后上传真的停了（没有新的上传分片）', putsOf(docOf('g1')).length === putsAtOff2);
+      var tFw = await untilStatus(docOf('host'), /等对方允许服务器中转/, 10000, 'f host waits');
+      check('接收方回到"等对方允许服务器中转"：' + tFw, statusKind(docOf('host')) === 'busy');
+
+      // G 一边先同意，另一边立刻跟着（不用等它自己的 20 秒）
+      await reloadHost('g', 'nodirect,fastrelay');
+      docOf('host').getElementById('dt-mode-share').click();
+      var code9 = await waitCode(docOf('host'));
+      var gStart = Date.now();
+      await openGuest('g1', 'r=' + code9 + '&dttest=nodirect');      // 访客没有 fastrelay，它自己的计时还是 12 / 20 秒
+      await until(function () {
+        var d = docOf('host');
+        var b = d.getElementById('dt-relay-ok');
+        return b && !b.hidden;
+      }, 10000, 'g allow button');
+      docOf('host').getElementById('dt-relay-ok').click();
+      var tG = await until(function () {
+        return /已连接/.test(statusOf(docOf('g1'))) && statusKind(docOf('g1')) === 'relay' ? statusOf(docOf('g1')) : '';
+      }, 12000, 'g follow');
+      var gSecs = (Date.now() - gStart) / 1000;
+      check('房主先同意，等着的访客立刻走中转连上（' + gSecs.toFixed(1) + ' 秒，没等它自己的 20 秒）：' + tG,
+        gSecs < 10 && statusKind(docOf('g1')) === 'relay');
+
+      // H 超过中转上限的文件：对方要看到原因和换路建议
+      await reloadHost('h', 'nodirect,fastrelay,relaycap');
+      docOf('host').getElementById('dt-mode-share').click();
+      var code10 = await waitCode(docOf('host'));
+      inject(docOf('host'), [R[2]]);
+      await openGuest('g1', 'r=' + code10 + '&dttest=nodirect,fastrelay');
+      await until(function () {
+        var d = docOf('host');
+        var b = d.getElementById('dt-relay-ok');
+        return (b && !b.hidden) || /可改用服务器中转/.test(statusOf(d));
+      }, 10000, 'h allow');
+      consentRelay(docOf('host'));
+      await until(function () { return rows(docOf('g1'), '#dt-download-list').length === 1; }, 14000, 'h list');
+      clickDownload(docOf('g1'), 0);
+      var mH = await untilDlMeta(docOf('g1'), 0, /太大/, 15000, 'h too big');
+      check('超过中转上限的文件：那一行写明原因和换路建议：' + mH, /太大/.test(mH) && /直连|热点/.test(mH));
+      check('那一行恢复成可以再点', dlBtn(docOf('g1'), 0) && !dlBtn(docOf('g1'), 0).disabled);
+
+      // ── 阶段 I：双路径架构（人数不限 / 中转名额 / 临时群 / 设备编号）──────────
+      if (!SKIP_AD) {
+        // I1 房间人数：服务端不再卡 12，连续加入 15 台都能拿到 pid，且编号连续
+        var roomI = await fetch('/tools/api/rooms', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ mode: 'share' })
+        }).then(function (r) { return r.json(); });
+        var joinedI = [];
+        for (var ii = 0; ii < 15; ii++) {
+          var rr = await fetch('/tools/api/rooms/' + roomI.rid + '/join', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}'
+          });
+          joinedI.push({ code: rr.status, body: await rr.json() });
+        }
+        check('15 台设备加入同一个房间全部成功（直连不限人数）：' +
+          joinedI.filter(function (x) { return x.code === 200; }).length + '/15',
+          joinedI.every(function (x) { return x.code === 200; }));
+        check('设备编号连续且互不重复（房主 1，访客 2~16）：' +
+          joinedI.map(function (x) { return x.body.no; }).join(','),
+          joinedI.every(function (x, k) { return x.body.no === k + 2; }));
+
+        // I2 中转名额：按连接登记，重复登记只占一个；第 13 条被拒
+        var hostI = roomI.pid;
+        var claims = [];
+        for (var ci = 0; ci < 13; ci++) {
+          var cr = await fetch('/tools/api/rooms/' + roomI.rid + '/relay', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ from: joinedI[ci].body.pid, to: hostI })
+          });
+          claims.push(cr.status);
+        }
+        check('前 12 条连接登记中转成功、第 13 条被拒（名额 12）：' + claims.join(','),
+          claims.slice(0, 12).every(function (c) { return c === 200; }) && claims[12] === 409);
+        var dup = await fetch('/tools/api/rooms/' + roomI.rid + '/relay', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ from: joinedI[0].body.pid, to: hostI })
+        });
+        check('同一条连接重复登记不重复占名额（幂等）', dup.status === 200);
+
+        // I3 临时群：直连两台设备，房主与访客互发消息，两边都看到对方编号
+        await reloadHost('i', '');
+        docOf('host').getElementById('dt-mode-share').click();
+        var codeI = await waitCode(docOf('host'));
+        await openGuest('g1', 'r=' + codeI);
+        await until(function () {
+          return !docOf('g1').getElementById('dt-chat').hidden;
+        }, 15000, 'i chat visible');
+        check('直连设备上出现临时群入口', docOf('host').getElementById('dt-chat').hidden === false &&
+          docOf('g1').getElementById('dt-chat').hidden === false);
+        var meHost = docOf('host').getElementById('dt-chat-me').textContent;
+        var meGuest = docOf('g1').getElementById('dt-chat-me').textContent;
+        check('双方都知道自己是设备 N：房主「' + meHost + '」、访客「' + meGuest + '」',
+          /设备 1/.test(meHost) && /设备 2/.test(meGuest));
+        docOf('host').getElementById('dt-chat-input').value = '同学们好';
+        docOf('host').getElementById('dt-chat-send').click();
+        await until(function () {
+          return /同学们好/.test(docOf('g1').getElementById('dt-chat-list').textContent);
+        }, 8000, 'i guest got chat');
+        check('房主发言，直连访客收到', /同学们好/.test(docOf('g1').getElementById('dt-chat-list').textContent));
+        docOf('g1').getElementById('dt-chat-input').value = '老师好';
+        docOf('g1').getElementById('dt-chat-send').click();
+        await until(function () {
+          return /老师好/.test(docOf('host').getElementById('dt-chat-list').textContent);
+        }, 8000, 'i host got chat');
+        check('访客发言，房主收到并显示设备编号：' +
+          docOf('host').getElementById('dt-chat-list').textContent.trim(),
+          /老师好/.test(docOf('host').getElementById('dt-chat-list').textContent) &&
+          /设备 2/.test(docOf('host').getElementById('dt-chat-list').textContent));
+
+        // I4 昵称：改名后署名带昵称，重新进房自动带出，清除后回到设备号
+        var gdoc = docOf('g1');
+        gdoc.getElementById('dt-nick-edit-btn').click();
+        gdoc.getElementById('dt-nick-input').value = '小李';
+        gdoc.getElementById('dt-nick-save').click();
+        gdoc.getElementById('dt-chat-input').value = '我是小李';
+        gdoc.getElementById('dt-chat-send').click();
+        await until(function () {
+          return /我是小李/.test(docOf('host').getElementById('dt-chat-list').textContent);
+        }, 8000, 'i nick chat');
+        var nickLine = docOf('host').getElementById('dt-chat-list').textContent;
+        check('改昵称后，房主看到的署名带昵称+设备号：' + nickLine.trim().slice(-40),
+          /小李/.test(nickLine) && /设备 2/.test(nickLine));
+        check('本机头部显示昵称：' + gdoc.getElementById('dt-chat-me').textContent,
+          /小李/.test(gdoc.getElementById('dt-chat-me').textContent));
+        await openGuest('g1', 'r=' + codeI + '&nickreload=1');   // 同一浏览器重新进房
+        await until(function () {
+          var d = docOf('g1');
+          return d.getElementById('dt-chat-me') && /小李/.test(d.getElementById('dt-chat-me').textContent);
+        }, 15000, 'i nick reload');
+        check('同一设备再进房，自动显示上次的昵称', /小李/.test(docOf('g1').getElementById('dt-chat-me').textContent));
+        gdoc = docOf('g1');
+        gdoc.getElementById('dt-nick-edit-btn').click();
+        gdoc.getElementById('dt-nick-clear').click();
+        check('清除昵称后回到设备号：' + gdoc.getElementById('dt-chat-me').textContent,
+          !/小李/.test(gdoc.getElementById('dt-chat-me').textContent) &&
+          /设备/.test(gdoc.getElementById('dt-chat-me').textContent));
+      }
+
+      await report({ ok: true, ms: Date.now() - t0, code: code, code2: code2, code3: code3,
+        benchMbps: Number(mbps.toFixed(1)), d: [code4, code5, code6], e: [code7, code8, code9, code10],
+        errors: errors.slice(-20), trace: trace.slice(-50) });
+    } catch (err) {
+      log('ERROR ' + err.message);
+      function tail(doc) {
+        if (!doc) { return ''; }
+        var items = doc.querySelectorAll('#dt-progress .dt-item');
+        return Array.prototype.map.call(items, function (li) {
+          return li.querySelector('.dt-item__meta').textContent;
+        }).slice(-3).join(' || ');
+      }
+      await report({
+        ok: false, error: String(err.message || err), ms: Date.now() - t0,
+        s_host: docOf('host') ? statusOf(docOf('host')) : '',
+        s_g1: docOf('g1') ? statusOf(docOf('g1')) : '',
+        i_host: tail(docOf('host')), i_g1: tail(docOf('g1')), i_g2: tail(docOf('g2')),
+        errors: errors.slice(-20),
+        trace: trace.slice(-45)
+      });
+    }
+  }());
+}());
+</script>
+</body></html>

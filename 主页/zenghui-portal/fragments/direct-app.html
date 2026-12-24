@@ -4,26 +4,27 @@
   <div class="dt-wechat" id="dt-wechat" hidden>
     <p class="dt-wechat__title">请在浏览器里打开</p>
     <p class="dt-wechat__step">点右上角的 <b>···</b> → 选 <b>在浏览器中打开</b>。</p>
-    <p class="dt-wechat__why">微信里传过来的文件存不到手机上，会白传一次。换到浏览器就能正常保存。</p>
+    <p class="dt-wechat__why">微信里保存不了文件。</p>
   </div>
 
-  <!-- 状态栏一行：左边进展，右边「取消 / 重新开始」。aria-live 只挂在文字那一格上，
-       按钮不在播报区里——否则每刷一次状态，读屏就把这两个按钮再念一遍。 -->
+  <!-- 状态栏一行：左边进展，右边「允许中转 / 取消 / 重新开始」。aria-live 只挂在文字那一格上，
+       按钮不在播报区里——否则每刷一次状态，读屏就把这几个按钮再念一遍。 -->
   <div class="dt-statusbar" id="dt-statusbar" hidden>
     <i class="dt-spin" aria-hidden="true"></i>
     <span id="dt-status-text" role="status" aria-live="polite"></span>
     <span class="dt-statusbar__actions">
+      <button class="dt-link" id="dt-relay-ok" type="button" hidden>允许中转</button>
       <button class="dt-link" id="dt-cancel" type="button" hidden>取消</button>
       <button class="dt-link" id="dt-reset" type="button" hidden>重新开始</button>
     </span>
   </div>
 
-  <!-- 「重新开始」会重载页面、让当前配对码作废，用半模态再问一次。
+  <!-- 「重新开始」会重载页面、让当前配对码作废；真会丢东西时才弹这个半模态确认。
        用原生 <dialog>：遮罩、Esc 关闭、焦点圈定与关闭后还焦都由浏览器兜底。 -->
   <dialog class="dt-sheet" id="dt-reset-sheet" tabindex="-1" aria-labelledby="dt-reset-title">
-    <p class="dt-sheet__title" id="dt-reset-title">当前二维码（配对码）作废，正在传的文件会中断</p>
+    <p class="dt-sheet__title" id="dt-reset-title">当前配对码会作废，正在传的文件会中断</p>
     <div class="dt-sheet__actions">
-      <button class="dt-sheet__danger" id="dt-reset-ok" type="button">确定</button>
+      <button class="dt-sheet__danger" id="dt-reset-ok" type="button">重新开始</button>
       <button class="pg-pill pg-pill--ghost" id="dt-reset-cancel" type="button">取消</button>
     </div>
   </dialog>
@@ -37,11 +38,8 @@
         <b>接收</b>
       </button>
     </div>
-    <p class="dt-start">
-      <button class="dt-link" id="dt-code-only" type="button">配对码加入</button>
-    </p>
-    <div class="dt-join" id="dt-join" hidden>
-      <label class="dt-join__label" for="dt-code-input">输入对方屏幕上的 6 位配对码</label>
+    <div class="dt-join" id="dt-join">
+      <label class="dt-join__label" for="dt-code-input">有配对码？</label>
       <div class="dt-join__row">
         <input class="dt-input" id="dt-code-input" type="text" maxlength="6" inputmode="numeric"
                pattern="[0-9]*" autocomplete="off" spellcheck="false" placeholder="6 位数字">
@@ -50,31 +48,28 @@
     </div>
   </div>
 
-  <!-- 配对区：左边二维码（点开放大）+ 配对码，右边直接是该模式下要做的事 -->
+  <!-- 配对区：左边二维码（点开放大）+ 配对码 + 复制链接，右边直接是该模式下要做的事 -->
   <div class="dt-pair" id="dt-pair" hidden>
     <div class="dt-pair__qrcol">
       <button class="dt-qr" id="dt-qr" type="button" aria-label="放大二维码"></button>
       <p class="dt-pair__code">配对码<b id="dt-code">------</b></p>
+      <button class="dt-link" id="dt-copy" type="button">复制链接</button>
     </div>
 
     <div class="dt-pair__side">
       <div class="dt-block" id="dt-share" hidden>
         <div class="dt-block__head">
-          <h2 class="dt-block__title">我分享的文件</h2>
           <div class="dt-block__actions">
             <button class="pg-pill pg-pill--ghost" id="dt-pick" type="button">选择文件</button>
             <button class="pg-pill pg-pill--ghost" id="dt-pick-folder" type="button">选择文件夹</button>
           </div>
         </div>
         <ul class="dt-list" id="dt-share-list"></ul>
-        <p class="dt-empty" id="dt-share-empty">还没选文件</p>
+        <p class="dt-empty" id="dt-share-empty"></p>
       </div>
 
       <div class="dt-block" id="dt-receive" hidden>
-        <div class="dt-block__head">
-          <h2 class="dt-block__title">接收发来的文件</h2>
-        </div>
-        <p class="dt-row">
+        <p class="dt-row" id="dt-dir-row">
           <span>保存位置</span>
           <b id="dt-dir-label">浏览器下载目录</b>
           <button class="dt-link" id="dt-dir-btn" type="button" hidden>更改</button>
@@ -87,45 +82,48 @@
       <div class="dt-request" id="dt-request" hidden>
         <p class="dt-request__title" id="dt-req-title"></p>
         <details class="dt-request__more">
-          <summary>看看是哪些文件</summary>
+          <summary>查看文件</summary>
           <ul class="dt-req-list" id="dt-req-list"></ul>
         </details>
         <div class="dt-request__actions">
           <button class="pg-pill pg-pill--primary" id="dt-accept" type="button">接收</button>
           <button class="pg-pill pg-pill--ghost" id="dt-decline" type="button">拒绝</button>
         </div>
-        <p class="dt-request__dir" id="dt-req-dir"></p>
+        <p class="dt-request__dir" id="dt-req-dir" hidden></p>
       </div>
     </div>
   </div>
 
-  <div class="dt-block" id="dt-downloads" hidden>
+  <div class="dt-block" id="dt-downloads" hidden aria-label="对方分享的文件">
     <div class="dt-block__head">
-      <h2 class="dt-block__title">对方分享的文件</h2>
+      <div class="dt-block__actions">
+        <button class="pg-pill pg-pill--ghost" id="dt-dl-all" type="button" hidden>全部下载</button>
+      </div>
     </div>
     <ul class="dt-list" id="dt-download-list"></ul>
     <p class="dt-empty" id="dt-download-empty">连上对方后，这里会显示可以下载的文件</p>
   </div>
 
   <div class="dt-block" id="dt-upload" hidden>
-    <div class="dt-block__head">
-      <h2 class="dt-block__title">传文件给对方</h2>
-      <div class="dt-block__actions">
-        <button class="pg-pill pg-pill--ghost" id="dt-pick2" type="button">选择文件</button>
-      </div>
+    <div class="dt-block__actions">
+      <button class="pg-pill pg-pill--ghost" id="dt-pick2" type="button">选择文件发送</button>
     </div>
-    <p class="dt-empty">选完自动发送</p>
   </div>
+
+  <!-- 服务器中转的许可：只有发文件的一方才看得见（脚本按 rid + ownsFiles 控制显隐），默认关、不记忆 -->
+  <label class="dt-check" id="dt-relay-row" hidden>
+    <input type="checkbox" id="dt-relay"> <span id="dt-relay-text"></span>
+  </label>
 
   <ul class="dt-list" id="dt-progress"></ul>
 
   <details class="dt-chat" id="dt-chat" hidden>
     <summary class="dt-chat__head">
-      <b id="dt-chat-count">临时群</b>
+      <b id="dt-chat-count">群聊</b>
       <span class="dt-chat__me" id="dt-chat-me"></span>
     </summary>
     <div class="dt-chat__box" id="dt-chat-box">
-      <p class="dt-chat__hint">只有直连的设备在群里，消息不经过服务器、不留存。</p>
+      <p class="dt-chat__hint">仅直连设备可见，关闭页面即清空</p>
       <div class="dt-chat__nick" id="dt-chat-nick">
         <button class="dt-link" id="dt-nick-edit-btn" type="button">改个名字</button>
       </div>
@@ -142,8 +140,6 @@
       </div>
     </div>
   </details>
-
-  <p class="dt-note" id="dt-note"></p>
 
   <input type="file" id="dt-file-input" multiple hidden>
   <input type="file" id="dt-dir-input" webkitdirectory hidden>

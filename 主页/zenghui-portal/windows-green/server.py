@@ -44,7 +44,7 @@ CONFIG = os.path.join(USER_DIR, "配置.txt")
 MAX_UPLOAD = 500 * 1024 * 1024  # 单次请求上限 500 MB
 UPLOAD_CHUNK_SIZE = 64 * 1024
 MAX_UPLOAD_HEADER_BYTES = 64 * 1024
-UPLOAD_SEMAPHORE = threading.BoundedSemaphore(1)
+UPLOAD_SEMAPHORE = threading.BoundedSemaphore(8)
 
 # 无控制台运行时（绿色版）stdout/stderr 是 None，统一重定向到日志文件，避免打印时报错
 if sys.stdout is None or sys.stderr is None:
@@ -703,7 +703,6 @@ SHARE_PAGE = """<!DOCTYPE html>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>__TITLE__</title><style>__CSS__</style></head><body><div class="wrap">
 <h1>__TITLE__</h1>
-<div class="sub">同一 WiFi 内使用 · 全程走局域网 · 不消耗手机流量</div>
 __BODY__
 </div>
 <script>
@@ -711,87 +710,109 @@ function checkedNames(){
   var boxes=document.querySelectorAll('.files input[type=checkbox]:checked');
   var a=[];for(var i=0;i<boxes.length;i++)a.push(boxes[i].value);return a;
 }
-if(document.getElementById('zipBtn')){
-document.getElementById('zipBtn').onclick=function(){
-  var names=checkedNames();
-  if(!names.length){document.getElementById('status').textContent='请先勾选要打包的文件';return;}
-  var q=names.map(function(n){return 'name='+encodeURIComponent(n)}).join('&');
-  window.location.href='/zip?'+q;
-};
+var zipBtn=document.getElementById('zipBtn');
+if(zipBtn){
+function zipLabel(){
+  var n=checkedNames().length;
+  zipBtn.textContent=n?('打包下载（'+n+'）'):'全部打包下载';
 }
-if(document.getElementById('send')){
+zipBtn.onclick=function(){
+  var names=checkedNames();
+  var q=names.map(function(n){return 'name='+encodeURIComponent(n)}).join('&');
+  window.location.href='/zip'+(q?('?'+q):'');
+};
+document.querySelectorAll('.files input[type=checkbox]').forEach(function(b){
+  b.addEventListener('change',zipLabel);
+});
+zipLabel();
+}
+var send=document.getElementById('send');
+if(send){
 var input=document.getElementById('file');
 var status=document.getElementById('status');
 var details=document.getElementById('uploadDetails');
 var progress=document.getElementById('uploadProgress');
-var send=document.getElementById('send');
 var cancel=document.getElementById('cancelUpload');
-var request=null;
+var MAX_UPLOAD_SIZE=500*1024*1024;
+var request=null,queue=[],current=0,doneCount=0,failed=[],cancelled=false;
 function formatBytes(bytes){
   if(bytes<1024)return bytes+' B';
   if(bytes<1048576)return (bytes/1024).toFixed(1)+' KB';
   return (bytes/1048576).toFixed(1)+' MB';
 }
-function finishUpload(){
+function finish(){
   request=null;send.disabled=false;input.disabled=false;cancel.hidden=true;
+  progress.hidden=true;details.textContent='';
+  var parts=[];
+  if(doneCount)parts.push('已上传 '+doneCount+' 个文件');
+  if(cancelled)parts.push('已取消');
+  if(failed.length)parts.push('失败：'+failed.join('；'));
+  status.textContent=parts.join('，')||'没有可上传的文件';
 }
-send.onclick=function(){
-  if(!input.files||!input.files.length){document.getElementById('status').textContent='请先选择文件';return;}
+function next(){
+  if(cancelled||current>=queue.length){finish();return;}
+  var f=queue[current];current++;
   var fd=new FormData();
-  for(var i=0;i<input.files.length;i++)fd.append('file',input.files[i]);
+  fd.append('file',f);
   request=new XMLHttpRequest();
   var started=Date.now();
-  send.disabled=true;input.disabled=true;cancel.hidden=false;
-  progress.hidden=false;progress.value=0;details.textContent='准备上传…';
-  status.textContent='正在上传…';
+  progress.hidden=false;progress.value=0;
   request.upload.onprogress=function(event){
     if(!event.lengthComputable)return;
     var elapsed=Math.max((Date.now()-started)/1000,0.001);
     var percent=event.total?Math.floor(event.loaded/event.total*100):0;
     progress.value=percent;
-    details.textContent=percent+'% · '+formatBytes(event.loaded)+' / '+formatBytes(event.total)+
-      ' · '+formatBytes(Math.round(event.loaded/elapsed))+'/秒';
-  };
-  request.upload.onload=function(){
-    cancel.hidden=true;
-    status.textContent='文件已发送，等待保存确认…';
+    details.textContent=current+'/'+queue.length+' · '+f.name+' · '+percent+'% · '+
+      formatBytes(Math.round(event.loaded/elapsed))+'/秒';
   };
   request.onload=function(){
-    var result;
+    var result,code=request.status;
     try{result=JSON.parse(request.responseText);}catch(error){result=null;}
-    if(request.status>=200&&request.status<300&&result){
-      status.textContent=result.msg;
-      if(result.ok)input.value='';
-    }else{
-      status.textContent=result&&result.msg?result.msg:'上传失败（HTTP '+request.status+'）';
-    }
+    request=null;
+    if(code>=200&&code<300&&result&&result.ok){doneCount++;}
+    else{failed.push(f.name+'（'+(result&&result.msg?result.msg:'HTTP '+code)+'）');}
+    next();
   };
-  request.onerror=function(){status.textContent='上传失败：网络连接中断';};
-  request.onabort=function(){status.textContent='上传已取消；未完成的文件已清理';};
-  request.onloadend=finishUpload;
+  request.onerror=function(){
+    request=null;
+    failed.push(f.name+'（网络连接中断）');
+    next();
+  };
+  request.onabort=function(){request=null;finish();};
   request.open('POST','/upload');
   request.send(fd);
+}
+send.onclick=function(){input.value='';input.click();};
+input.onchange=function(){
+  if(!input.files||!input.files.length)return;
+  queue=[];failed=[];doneCount=0;current=0;cancelled=false;
+  for(var i=0;i<input.files.length;i++){
+    var f=input.files[i];
+    if(f.size>MAX_UPLOAD_SIZE){failed.push('「'+f.name+'」超过 500 MB，传不了');}
+    else queue.push(f);
+  }
+  if(!queue.length){status.textContent=failed.join('；');return;}
+  send.disabled=true;input.disabled=true;cancel.hidden=false;
+  status.textContent='';
+  next();
 };
-cancel.onclick=function(){if(request)request.abort();};
+cancel.onclick=function(){cancelled=true;if(request)request.abort();else finish();};
 }
 </script></body></html>"""
 
 DOWNLOAD_CARD = """<div class="card">
-<div class="bar"><h2 style="margin:0">下载文件</h2>
-<button class="ghost" id="zipBtn" type="button">打包下载选中项</button></div>
+<div class="bar"><h2 style="margin:0">下载文件</h2>__ZIPBTN__</div>
 <ul class="files">__FILES__</ul>
-<div class="hint">点文件名下载；勾选多个后点「打包下载选中项」可打包为一个 zip。文件夹可点开。</div>
 </div>"""
 
 UPLOAD_CARD = """<div class="card">
 <h2>上传文件给发布方</h2>
-<div class="hint">__UPLOAD_HINT__</div>
-<input type="file" id="file" multiple>
+<input type="file" id="file" multiple hidden>
+<button id="send" type="button">选择文件上传</button>
+<button id="cancelUpload" class="ghost" type="button" hidden>取消</button>
 <div id="status" role="status" aria-live="polite"></div>
 <progress id="uploadProgress" max="100" value="0" hidden aria-label="上传进度"></progress>
 <div id="uploadDetails"></div>
-<button id="send" type="button">上传</button>
-<button id="cancelUpload" class="ghost" type="button" hidden>取消上传</button>
 </div>"""
 
 CONTROL_PAGE = """<!DOCTYPE html>
@@ -799,57 +820,60 @@ CONTROL_PAGE = """<!DOCTYPE html>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>局域网传文件 · 发布方</title><style>__CSS__</style></head><body><div class="wrap">
 <h1>局域网传文件</h1>
-<div class="sub">发布方控制台 · 只有这台电脑能看到</div>
+<div class="sub">只有这台电脑能打开本页</div>
 
 <div class="card" style="text-align:center">
+<div id="netArea">
 <div id="qr" title="点击放大" tabindex="0" role="button" aria-label="放大二维码"></div>
-<div class="hint" style="margin:10px 0 0">点击二维码可放大</div>
-<div class="urlrow"><span class="url" id="url">—</span><button id="copy" type="button" class="ghost">复制</button></div>
+<div class="urlrow"><span class="url" id="url">—</span><button id="copy" type="button" class="ghost">复制</button><span class="hint" id="copyMsg" style="margin:0"></span></div>
 <div id="lanBtns" style="margin:0 0 6px"></div>
-<div class="hint" style="margin:2px 0 0">对方扫码或输入网址即可下载、上传</div>
+<div class="hint" style="margin:2px 0 0">对方扫码即可下载、上传</div>
+</div>
+<div id="noNet" hidden style="padding:24px 0;color:#646a73;font-size:14px">
+电脑没有连接网络，连上 WiFi 后自动出现二维码</div>
 </div>
 
 <div class="card" style="text-align:left">
 <h2>文件夹</h2>
 <div class="prow">
-<label>共享目录 <em>— 对方下载这里面的文件</em></label>
+<label>共享目录 <em>— 对方下载</em></label>
 <div style="display:flex;gap:8px">
 <input type="text" id="sharePath" spellcheck="false" style="flex:1">
 <button type="button" id="pickShare">选择文件夹</button>
 </div>
 <div class="staging-note">暂存区：__STAGING_DIR_NAME__</div>
+<span class="hint" id="shareMsg"></span>
 </div>
 <div class="prow">
-<label>接收目录 <em>— 对方上传的文件存到这里</em></label>
+<label>接收目录 <em>— 对方上传到这里</em></label>
 <div style="display:flex;gap:8px">
 <input type="text" id="inboxPath" spellcheck="false" style="flex:1">
 <button type="button" id="pickInbox">选择文件夹</button>
 </div>
+<span class="hint" id="inboxMsg"></span>
 </div>
 <div class="prow" style="display:flex;gap:20px;flex-wrap:wrap;align-items:center">
 <label style="font-size:13px;display:flex;align-items:center;gap:6px;margin:0"><input type="checkbox" id="shareOn"> 开放下载</label>
 <label style="font-size:13px;display:flex;align-items:center;gap:6px;margin:0"><input type="checkbox" id="inboxOn"> 开放上传</label>
-<span class="hint">不勾选 = 对方页面上不出现这一栏</span>
-</div>
-<div class="prow">
-<button class="primary" id="savePaths" type="button" hidden style="background:#1a5fb4;color:#fff;border-color:#1a5fb4">保存并生效</button>
-<span class="hint" id="pathMsg"></span>
+<span class="hint" id="switchMsg"></span>
 </div>
 </div>
 
 <div class="card" style="text-align:left">
-<div class="bar"><h2 style="margin:0">收件箱</h2>
-<a href="/inbox" style="color:#1a5fb4">打开收件箱</a></div>
-<div class="hint" style="margin:8px 0 0">对方上传的文件只在这台电脑能看到，可以在这里下载或删除。</div>
+<div class="bar"><h2 style="margin:0">收到的文件（__INBOX_COUNT__）</h2>
+<span>
+<button id="viewInbox" type="button" class="ghost">查看</button>
+<button id="openInbox" type="button" class="ghost">打开文件夹</button>
+<span class="hint" id="inboxCardMsg" style="margin-left:4px"></span>
+</span></div>
 </div>
 
 <div class="card" style="text-align:left">
 <button id="stop" type="button" class="ghost" style="color:#a32d2d;border-color:#e5e6eb">停止服务</button>
-<span class="hint" style="margin-left:8px">停止后程序退出，下次再双击启动</span>
 </div>
 
 <div class="foot" style="margin-top:16px;color:#8f959e;font-size:12px;line-height:1.8">
-对方打不开时：多半是防火墙没允许，或 WiFi 开了「AP 隔离」——排障方法见「使用说明.txt」。</div>
+对方打不开：防火墙弹窗选「允许访问」；校园、酒店 WiFi 请改用手机热点。</div>
 </div>
 <div id="qrMask"><div id="qrBox"><div id="qrBig"></div><div id="qrBigUrl"></div>
 <div id="qrBigHint">点击空白处关闭</div></div></div>
@@ -861,40 +885,48 @@ var shareEl = document.getElementById('sharePath');
 var inboxEl = document.getElementById('inboxPath');
 var shareOnEl = document.getElementById('shareOn');
 var inboxOnEl = document.getElementById('inboxOn');
-var msgEl = document.getElementById('pathMsg');
-var saveBtn = document.getElementById('savePaths');
+var shareMsgEl = document.getElementById('shareMsg');
+var inboxMsgEl = document.getElementById('inboxMsg');
+var switchMsgEl = document.getElementById('switchMsg');
 var applied = null;
 
-function currentSettings() {
-  return { share: shareEl.value, inbox: inboxEl.value,
-           shareOn: shareOnEl.checked, inboxOn: inboxOnEl.checked };
-}
-function sameSettings(a, b) {
-  return a.share === b.share && a.inbox === b.inbox &&
-         a.shareOn === b.shareOn && a.inboxOn === b.inboxOn;
-}
-function refreshSaveButton() {
-  if (!applied) return;
-  var current = currentSettings();
-  saveBtn.hidden = sameSettings(current, applied);
-}
-function setApplied(d, previous) {
+function setApplied(d) {
   applied = { share: d.share, inbox: d.inbox, shareOn: d.shareOn, inboxOn: d.inboxOn };
-  if (!previous || shareEl.value === previous.share) shareEl.value = d.share;
-  if (!previous || inboxEl.value === previous.inbox) inboxEl.value = d.inbox;
-  if (!previous || shareOnEl.checked === previous.shareOn) shareOnEl.checked = d.shareOn;
-  if (!previous || inboxOnEl.checked === previous.inboxOn) inboxOnEl.checked = d.inboxOn;
-  refreshSaveButton();
+  shareEl.value = d.share;
+  inboxEl.value = d.inbox;
+  shareOnEl.checked = d.shareOn;
+  inboxOnEl.checked = d.inboxOn;
+}
+function say(el, t, cls) { el.textContent = t; el.className = 'hint' + (cls ? ' ' + cls : ''); }
+function apply(patch, el, revert) {
+  fetch('/settings/paths', { method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(patch)
+  }).then(function(r){return r.json();}).then(function(d){
+    if (d && d.ok) {
+      setApplied(d);
+      say(el, '已生效', 'ok');
+    } else {
+      say(el, (d && d.msg) || '没有生效', 'err');
+      if (revert) revert();
+    }
+  }).catch(function(e){
+    say(el, '没有生效：' + e, 'err');
+    if (revert) revert();
+  });
 }
 
 function draw(i) {
   cur = i;
+  document.getElementById('netArea').hidden = false;
+  document.getElementById('noNet').hidden = true;
   var box = document.getElementById('qr'); box.innerHTML = '';
   new QRCode(box, { text: LAN_URLS[i], width: 240, height: 240,
     colorDark: '#1f2329', colorLight: '#ffffff', correctLevel: QRCode.CorrectLevel.M });
   document.getElementById('url').textContent = LAN_URLS[i];
   var bs = document.getElementById('lanBtns'), h = '';
   if (LAN_URLS.length > 1) {
+    h = '<span class="hint" style="margin-right:4px">手机打不开？换一个地址：</span>';
     LAN_URLS.forEach(function(u, j) {
       var host = new URL(u).host;
       h += '<button type="button" style="' + (j === i ? 'background:#1a5fb4;color:#fff;' : '') + '" onclick="draw(' + j + ')">' + host + '</button>';
@@ -902,24 +934,14 @@ function draw(i) {
   }
   bs.innerHTML = h;
 }
-function setMsg(t, cls) { msgEl.textContent = t; msgEl.className = 'hint' + (cls ? ' ' + cls : ''); }
-
-function save() {
-  var submitted = currentSettings();
-  saveBtn.disabled = true; setMsg('保存中…', '');
-  fetch('/settings/paths', { method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(submitted)
-  }).then(function(r){return r.json();}).then(function(d){
-    if (d && d.ok) {
-      setApplied(d, submitted);
-      setMsg('已生效', 'ok');
-    } else setMsg((d && d.msg) || '保存失败', 'err');
-  }).catch(function(e){ setMsg('保存失败：' + e, 'err'); })
-    .then(function(){ saveBtn.disabled = false; refreshSaveButton(); });
+function showNoNet() {
+  document.getElementById('netArea').hidden = true;
+  document.getElementById('noNet').hidden = false;
 }
+
 function pick(field) {
-  setMsg('请在弹出的窗口里选择文件夹…', '');
+  var el = field === 'share' ? shareMsgEl : inboxMsgEl;
+  say(el, '请在弹出的窗口里选择文件夹…', '');
   fetch('/settings/pick', { method: 'POST',
     headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ field: field })
   }).then(function(r){return r.json();}).then(function(d){
@@ -928,29 +950,44 @@ function pick(field) {
         applied = { share: d.share, inbox: d.inbox,
                     shareOn: d.shareOn, inboxOn: d.inboxOn };
       }
-      if (field === 'share') {
-        shareEl.value = d.path;
-        applied.share = d.path;
-      } else {
-        inboxEl.value = d.path;
-        applied.inbox = d.path;
-      }
-      refreshSaveButton();
-      setMsg('已立即生效', 'ok');
-    } else setMsg((d && d.msg) || '未选择', '');
-  }).catch(function(e){ setMsg('选择失败：' + e, 'err'); });
+      applied[field] = d.path;
+      if (field === 'share') shareEl.value = d.path; else inboxEl.value = d.path;
+      say(el, '已生效', 'ok');
+    } else say(el, (d && d.msg) || '未选择', '');
+  }).catch(function(e){ say(el, '选择失败：' + e, 'err'); });
 }
-saveBtn.onclick = save;
-shareEl.addEventListener('input', refreshSaveButton);
-inboxEl.addEventListener('input', refreshSaveButton);
-shareOnEl.addEventListener('change', refreshSaveButton);
-inboxOnEl.addEventListener('change', refreshSaveButton);
+shareEl.addEventListener('change', function(){
+  if (!applied) return;
+  apply({ share: shareEl.value }, shareMsgEl, function(){ shareEl.value = applied.share; });
+});
+inboxEl.addEventListener('change', function(){
+  if (!applied) return;
+  apply({ inbox: inboxEl.value }, inboxMsgEl, function(){ inboxEl.value = applied.inbox; });
+});
+shareEl.addEventListener('keydown', function(e){ if (e.key === 'Enter') { e.preventDefault(); shareEl.blur(); } });
+inboxEl.addEventListener('keydown', function(e){ if (e.key === 'Enter') { e.preventDefault(); inboxEl.blur(); } });
+shareOnEl.addEventListener('change', function(){
+  if (!applied) return;
+  apply({ shareOn: shareOnEl.checked }, switchMsgEl, function(){ shareOnEl.checked = applied.shareOn; });
+});
+inboxOnEl.addEventListener('change', function(){
+  if (!applied) return;
+  apply({ inboxOn: inboxOnEl.checked }, switchMsgEl, function(){ inboxOnEl.checked = applied.inboxOn; });
+});
 document.getElementById('pickShare').onclick = function(){ pick('share'); };
 document.getElementById('pickInbox').onclick = function(){ pick('inbox'); };
+var copyMsgEl = document.getElementById('copyMsg');
 document.getElementById('copy').onclick = function(){
   var t = LAN_URLS[cur];
-  if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(t).then(function(){ setMsg('已复制：' + t, 'ok'); });
-  else prompt('手动复制：', t);
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(t).then(function(){ say(copyMsgEl, '已复制', 'ok'); });
+  } else prompt('手动复制：', t);
+};
+document.getElementById('viewInbox').onclick = function(){ window.location.href = '/inbox'; };
+document.getElementById('openInbox').onclick = function(){
+  fetch('/inbox/open', { method: 'POST' }).then(function(r){return r.json();}).then(function(d){
+    say(document.getElementById('inboxCardMsg'), (d && d.ok) ? '已打开' : ((d && d.msg) || '打不开'), d && d.ok ? 'ok' : 'err');
+  }).catch(function(e){ say(document.getElementById('inboxCardMsg'), '打不开：' + e, 'err'); });
 };
 document.getElementById('stop').onclick = function(){
   if (!confirm('确定停止服务吗？停止后需要重新双击程序才能再次使用。')) return;
@@ -982,7 +1019,17 @@ fetch('/settings/paths').then(function(r){return r.json();}).then(function(d){
     setApplied(d);
   }
 });
-draw(0);
+if (LAN_URLS.length) {
+  draw(0);
+} else {
+  showNoNet();
+  var lanTimer = setInterval(function(){
+    fetch('/lan').then(function(r){return r.json();}).then(function(d){
+      // 地址一到就停：再轮下去每 5 秒重画一次，把已选的地址又弹回第一个
+      if (d && d.ok && d.urls && d.urls.length) { LAN_URLS = d.urls; draw(0); clearInterval(lanTimer); }
+    }).catch(function(){});
+  }, 5000);
+}
 </script></body></html>"""
 
 
@@ -1009,9 +1056,37 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         path = urllib.parse.urlsplit(self.path).path
         is_download = ((not path.endswith("/") and not path.startswith("/inbox"))
                        or path.startswith("/inbox/download") or path == "/zip")
-        if is_download:
+        if is_download and not getattr(self, "_error_page", False):
             self.send_header("Content-Disposition", "attachment")
         super().end_headers()
+
+    def send_error(self, code, message=None, explain=None):
+        """错误页：中文小页面 + 返回链接，不让浏览器把错误页当附件下载。"""
+        if code == 403:
+            text = ("发布方暂时关闭了下载" if message == "Sharing disabled"
+                    else "只能在发布方的电脑上打开")
+        elif code == 404:
+            text = "文件不存在或已移走"
+        else:
+            text = "出错了，请重试"
+        payload = ('<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">'
+                   '<meta name="viewport" content="width=device-width,initial-scale=1">'
+                   '<title>%d</title><style>%s</style></head><body><div class="wrap">'
+                   '<div class="card" style="margin-top:40px;text-align:center">'
+                   '<div style="font-size:15px;margin-bottom:14px">%s</div>'
+                   '<a href="/" style="color:#1a5fb4">返回</a>'
+                   '</div></div></body></html>'
+                   % (code, PAGE_CSS, html.escape(text))).encode("utf-8")
+        self.close_connection = True
+        self._error_page = True
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+        finally:
+            self._error_page = False
 
     def log_message(self, fmt, *args):
         sys.stderr.write("[访问] %s - %s\n" % (self.address_string(), fmt % args))
@@ -1334,6 +1409,8 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             return self.serve_settings()
         if path == "/settings":
             return self.settings_page()
+        if path == "/lan":
+            return self.serve_lan()
         if path_is_hidden(path):
             self.send_error(404, "Not found")
             return
@@ -1357,6 +1434,8 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             return self.handle_upload()
         if path == "/inbox/delete":
             return self.handle_delete()
+        if path == "/inbox/open":
+            return self.handle_inbox_open()
         if path == "/settings/paths":
             return self.handle_settings_paths()
         if path == "/settings/save":
@@ -1373,6 +1452,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         body = ""
         if share_on:
             rows = []
+            has_files = False
             try:
                 names = sorted(os.listdir(SHARE))
             except OSError:
@@ -1384,22 +1464,27 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 if not os.path.isdir(full) and not os.path.isfile(full):
                     continue
                 q = urllib.parse.quote(name)
-                meta = "目录" if os.path.isdir(full) else fmt_size(os.path.getsize(full))
-                box = "" if os.path.isdir(full) else ('<input type="checkbox" value="%s">' % html.escape(name, quote=True))
+                is_dir = os.path.isdir(full)
+                meta = "目录" if is_dir else fmt_size(os.path.getsize(full))
+                box = "" if is_dir else ('<input type="checkbox" value="%s">' % html.escape(name, quote=True))
+                if not is_dir:
+                    has_files = True
                 rows.append('<li>%s<a href="%s">%s</a><span class="meta">%s</span></li>'
                             % (box, q, html.escape(name), meta))
             if not rows:
                 rows.append('<li style="color:#8f959e;font-size:13px">（发布方还没有放文件）</li>')
-            body += DOWNLOAD_CARD.replace("__FILES__", "".join(rows))
+            zipbtn = ('<button class="ghost" id="zipBtn" type="button">全部打包下载</button>'
+                      if has_files else "")
+            body += (DOWNLOAD_CARD.replace("__FILES__", "".join(rows))
+                                  .replace("__ZIPBTN__", zipbtn))
         else:
-            body += ('<div class="card"><div class="hint" style="margin:0">'
-                     '发布方暂时关闭了下载。</div></div>')
+            body += ('<div class="card" style="color:#646a73;font-size:14px">'
+                     '发布方暂时关闭了下载。</div>')
         if inbox_on:
-            hint = "上传的文件只有发布方能看到，其他人看不到。单个文件上限 500 MB。"
-            body += UPLOAD_CARD.replace("__UPLOAD_HINT__", hint)
+            body += UPLOAD_CARD
         else:
-            body += ('<div class="card"><div class="hint" style="margin:0">'
-                     '发布方暂时关闭了上传。</div></div>')
+            body += ('<div class="card" style="color:#646a73;font-size:14px">'
+                     '发布方暂时关闭了上传。</div>')
         if share_on and inbox_on:
             title = "文件下载与上传"
         elif share_on:
@@ -1414,22 +1499,39 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         self.send_html(page)
 
     def serve_control(self):
-        global QRJS
         urls = ["http://%s:%d/" % (ip, self.server.server_port) for ip in lan_ips()]
-        if not urls:
-            urls = ["http://127.0.0.1:%d/" % self.server.server_port]
+        try:
+            inbox_n = len([n for n in os.listdir(INBOX)
+                           if os.path.isfile(os.path.join(INBOX, n))])
+        except OSError:
+            inbox_n = 0
         page = (CONTROL_PAGE.replace("__CSS__", PAGE_CSS)
                             .replace("__STAGING_DIR_NAME__", STAGING_DIR_NAME)
                             .replace("__QRJS__", QRJS)
+                            .replace("__INBOX_COUNT__", str(inbox_n))
                             .replace("__LAN_URLS__", json.dumps(urls, ensure_ascii=False))
                             .replace("__PORT__", str(self.server.server_port)))
         self.send_html(page)
+
+    def serve_lan(self):
+        """控制台页断网时的自动重查：返回当前的局域网地址列表（只给本机）。"""
+        if not self.is_local():
+            return self.json_cors(False, "只有本机可以查看", status=403)
+        urls = ["http://%s:%d/" % (ip, self.server.server_port) for ip in lan_ips()]
+        return self.json_cors(True, "", {"urls": urls})
 
     def serve_zip(self, query):
         if not CFG["共享开关"]:
             self.send_error(403, "Sharing disabled")
             return
         names = urllib.parse.parse_qs(query).get("name", [])
+        if not names:
+            # 「全部打包下载」不带参数：把共享目录下的文件都打进去
+            try:
+                names = [n for n in sorted(os.listdir(SHARE))
+                         if not is_hidden(n) and os.path.isfile(os.path.join(SHARE, n))]
+            except OSError:
+                names = []
         response_started = False
         try:
             with tempfile.TemporaryFile(mode="w+b") as archive:
@@ -1485,7 +1587,8 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             size = fmt_size(os.path.getsize(full))
             rows.append(
                 '<li><a href="/inbox/download?name=%s">%s</a><span class="meta">%s</span>'
-                '<form method="post" action="/inbox/delete">'
+                '<form method="post" action="/inbox/delete" '
+                'onsubmit="return confirm(\'删除这个文件？\')">'
                 '<input type="hidden" name="name" value="%s">'
                 '<button type="submit" style="color:#a32d2d">删除</button></form></li>'
                 % (q, html.escape(name), size, html.escape(name, quote=True)))
@@ -1578,9 +1681,9 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         ctype = self.headers.get("Content-Type", "")
         if not ctype.lower().startswith("multipart/form-data"):
             return self.json_resp(False, "上传格式错误")
-        if not UPLOAD_SEMAPHORE.acquire(False):
+        if not UPLOAD_SEMAPHORE.acquire(timeout=120):
             self.close_connection = True
-            return self.json_resp(False, "当前有上传正在处理，请稍后重试")
+            return self.json_resp(False, "当前上传较多，请稍后重试")
         try:
             saved = _save_multipart_upload(self.rfile, length, ctype, INBOX)
         except EOFError:
@@ -1600,6 +1703,18 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         if len(saved) > 3:
             msg_text += " 等"
         return self.json_resp(True, msg_text)
+
+    def handle_inbox_open(self):
+        """控制台「打开文件夹」：在本机资源管理器里打开接收目录（只允许本机 + 同源请求）。"""
+        if not self.is_local():
+            return self.json_cors(False, "只有本机可以打开", status=403)
+        if not self.origin_ok():
+            return self.json_cors(False, "来源不被允许", status=403)
+        try:
+            os.startfile(INBOX)
+        except OSError as e:
+            return self.json_resp(False, "打不开：%s" % e)
+        return self.json_resp(True, "已打开")
 
     def handle_delete(self):
         if not self.is_local():
