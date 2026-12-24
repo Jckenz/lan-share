@@ -1,1 +1,6 @@
-﻿__pycache__/`n*.py[cod]`ndist/`nbuild/`n收到的文件/*`n共享文件/*`n
+__pycache__/
+*.py[cod]
+dist/
+build/
+收到的文件/*
+共享文件/*

@@ -9,6 +9,7 @@
   "kickerHref": "/tools/",
   "heading": "局域网传文件",
   "lead": "同一 WiFi 下互传，免安装。",
+  "assetVer": "20261224a",
   "download": {
     "title": "超大文件：Windows 绿色版",
     "href": "lan-share-1.2.0.zip",
@@ -48,4 +49,5 @@
       }
     ]
   }
-}
+}
+
